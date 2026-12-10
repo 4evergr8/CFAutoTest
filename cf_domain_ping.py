@@ -46,6 +46,8 @@ DNS_TIMEOUT = 5.0             # 单次查询超时(秒)
 DNS_CONCURRENCY = 10          # 查询并发, 每次新建 TLS 连接, 太高会被限流
 
 PING_ATTEMPTS = 3             # 每个 IP 测几次, 取平均值作为该 IP 成绩
+PING_MIN_SUCCESS = 3          # 3 次握手至少成功几次, 少于此值直接淘汰
+PING_JITTER_MAX_MS = 150      # 最快与最慢之差超过此值淘汰(抖动大)
 PING_TIMEOUT_MS = 2000        # 单次 TLS 握手超时(含完整握手, 别设太小)
 PING_CONCURRENCY = 50         # 并发数(TLS 握手吃 CPU, 太高会虚高)
 
@@ -231,8 +233,13 @@ async def probe(dom, sem, dns_sem):
                         pass
                 except Exception as e:
                     err = type(e).__name__
-            if not vals:
+
+            # 测试阶段直接淘汰不稳定节点
+            if len(vals) < PING_MIN_SUCCESS:
                 continue
+            if max(vals) - min(vals) > PING_JITTER_MAX_MS:
+                continue
+
             avg = sum(vals) / len(vals)
             if best is None or avg < best:
                 best, best_ip = avg, ip
