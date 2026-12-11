@@ -272,7 +272,7 @@ def main():
         print(f"  列表来源  : {SOURCE_URL}")
         print(f"  DNS 解析  : {DNS} (DoT, SNI {DNS_SNI})")
         print(f"  入选条件  : 解析到 CF 网段 且 TLS 握手 <= {LATENCY_MAX_MS} ms, 取前 {TOP_N} 个")
-        print(f"  测试方式  : 每个 IP 测 {PING_ATTEMPTS} 次取平均, 域名取各 IP 最小, 并发 {PING_CONCURRENCY}")
+        print(f"  测试方式  : 每个 IP 测 {PING_ATTEMPTS} 次须全部成功, 抖动 <= {PING_JITTER_MAX_MS}ms, 取平均; 域名取各 IP 最小, 并发 {PING_CONCURRENCY}")
         print(f"  握手 SNI  : {SNI or '域名自身'}")
         print(f"  单次超时  : {PING_TIMEOUT_MS} ms")
         print(f"  网络代理  : {PROXY_URL or '未配置'}")
