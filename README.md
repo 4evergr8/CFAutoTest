@@ -1,6 +1,14 @@
 # CFAutoTest
 
-批量筛选 Cloudflare 优选 IP 中「延迟低、下载快」的节点，结果输出为 `result.txt` / `result.csv`，并自动上传到 GitHub Release。
+批量筛选 Cloudflare 优选资源，结果自动上传到 GitHub Release。项目包含三个脚本：
+
+| 脚本 | 用途 | 输出 |
+|---|---|---|
+| `cf_node_speedtest.py` | 反代节点延迟 + 下载速度筛选 | `result.txt` / `result.csv` |
+| `cf_official_latency.py` | CF 官方网段延迟优选 | `cf_latency.txt` / `cf_latency.csv` |
+| `cf_domain_ping.py` | CF 优选域名延迟筛选 | `cf_domains_result.txt` / `cf_domains_result.csv` |
+
+以下主体文档描述 `cf_node_speedtest.py`，`cf_domain_ping.py` 见文末章节。
 
 ## 工作原理
 
@@ -132,3 +140,65 @@ new Env('CF 节点测速')
 - 节点列表每次都会轮换，反代 IP 存活周期短，不能缓存结果
 - 列表源站速度不稳定，偶尔会下载失败（脚本会先代理后直连各试一次）
 - 单国候选数量差异大（JP/SG 各 400+，TW 只有 20 左右），小池子可能凑不满配额
+
+## CF 域名优选（cf_domain_ping.py）
+
+与 `cf_node_speedtest.py` 测 IP 节点不同，本脚本从**域名列表**里挑延迟最低的 CF 优选域名：域名经 DoT 解析出 A 记录，只保留 Cloudflare 官方网段的 IP，再做 TLS 握手测延迟。
+
+```
+下载域名列表  →  DoT 解析 A 记录  →  只保留 CF 网段 IP  →  并发 TLS 握手(SNI=域名)
+    →  稳定性筛选  →  排序取前 N  →  写 txt/csv  →  上传 GitHub Release
+```
+
+### 稳定性筛选（测试阶段就淘汰坏节点）
+
+每个 IP 握手 `PING_ATTEMPTS` 次（默认 3），两个淘汰条件**在测速阶段直接生效**：
+
+1. **必须每次都成功**：`len(vals) < PING_ATTEMPTS` 即淘汰。任一次握手超时或失败，该 IP 不参与排名。
+2. **抖动不能过大**：`max(vals) - min(vals) > PING_JITTER_MAX_MS`（默认 150ms）即淘汰。
+
+存活的 IP 取各次延迟的**平均值**作为成绩；一个域名解析到多个 IP 时，取其中成绩最优的那个。可用的域名再按 `LATENCY_MAX_MS`（默认 800ms）过滤，按成绩升序取前 `TOP_N`（默认 15）个。
+
+### 输出
+
+- `cf_domains_result.txt`：每行 `域名#域名 平均延迟(ms)`
+- `cf_domains_result.csv`：列 `domain / ip / ping_ms / status / selected`，含全部域名，`selected=Y` 为入选者
+
+`status` 取值：
+
+| 值 | 含义 |
+|---|---|
+| `ok` | 通过稳定性筛选并测出延迟 |
+| `not_cf` | A 记录均不在 CF 网段 |
+| `dns_*` | DoT 解析失败（后缀为异常类型） |
+| `TimeoutError` / 其他异常名 | 该域名所有 IP 握手均失败或抖动淘汰 |
+| `fail` | 失败但未捕获到具体异常类型 |
+
+### 特有配置
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `SOURCE_URL` | cmliu/CF-Pages-BestCF 域名列表 | 域名来源 |
+| `DNS` | `tls://223.5.5.5` | DoT 解析器 |
+| `DNS_SNI` | `dns.alidns.com` | DoT 证书校验用 SNI |
+| `DNS_TIMEOUT` | `5.0` | 单次解析超时（秒） |
+| `DNS_CONCURRENCY` | `10` | 解析并发，太高会被限流 |
+| `PING_ATTEMPTS` | `3` | 每个 IP 握手次数，**必须全部成功** |
+| `PING_JITTER_MAX_MS` | `150` | 抖动上限（最慢减最快），超过即淘汰 |
+| `PING_TIMEOUT_MS` | `2000` | 单次握手超时 |
+| `PING_CONCURRENCY` | `50` | 握手并发 |
+| `LATENCY_MAX_MS` | `800` | 平均延迟上限 |
+| `TOP_N` | `15` | 最终入选数量 |
+| `CF_CIDRS` | CF 官方 ips-v4 | 只保留这些网段的 A 记录 |
+
+### 环境变量与运行
+
+环境变量同 `cf_node_speedtest.py`（`GITHUB_REPO` / `GITHUB_TOKEN` / `RELEASE_TAG` / `RELEASE_NAME` / `PROXY`），额外支持 `SNI`（握手用的 SNI，留空则用域名自身）。下载列表按顺序尝试：裸连 → 局域网 Clash（`PROXY`）→ GitHub 反代。
+
+```
+python cf_domain_ping.py
+```
+
+青龙部署：脚本头部已写好 `cron: 0 0 */2 * * *`（每两天一次）与 `new Env('CF 域名优选')`。
+
+**注意**：本脚本测的是 CF CDN 域名入口，用于 CDN 加速；不测 Clash 代理节点，不能用来筛选代理出口。
