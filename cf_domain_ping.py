@@ -52,6 +52,7 @@ PING_CONCURRENCY = 50         # 并发数(TLS 握手吃 CPU, 太高会虚高)
 
 LATENCY_MAX_MS = 800          # 延迟上限, 超过的不入选(含 TLS, 比纯 RTT 大 3-5 倍)
 TOP_N = 15                   # 最终取前几个
+MIN_UPLOAD = 5               # 入选少于此数量时不推送云端
 
 # 只测落在这些网段里的 A 记录(Cloudflare 官方 ips-v4)
 CF_CIDRS = [
@@ -344,6 +345,9 @@ def main():
 
         # ---- 6. 上传到 GitHub Release ----
         stage = "上传 Release"
+        if len(picked) < MIN_UPLOAD:
+            print(f"\n[release] 入选 {len(picked)} 个 < {MIN_UPLOAD} 个, 跳过推送云端")
+            return
         if not (GITHUB_REPO and GITHUB_TOKEN):
             print("\n[release] 未配置 GITHUB_REPO / GITHUB_TOKEN, 跳过上传")
             return
