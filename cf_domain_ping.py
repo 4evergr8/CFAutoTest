@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-cron: 0 30 */1 * * *
+cron: 0 30 * * * *
 new Env('CF 域名优选')
 
 CF 优选域名延迟筛选
