@@ -41,7 +41,7 @@ import ech_probe
 # ============================================================
 
 SOURCE_URL = "https://raw.githubusercontent.com/cmliu/CF-Pages-BestCF/main/cf_domains.txt"
-PORT = 8443                    # CF 非 443 HTTPS 端口, 避开针对 443 的干扰
+PORT = 2083                    # CF 非 443 HTTPS 端口, 避开针对 443 的干扰
 
 # 域名解析走 DoT (tls://host:port, 端口默认 853)
 DNS = "tls://223.5.5.5"
