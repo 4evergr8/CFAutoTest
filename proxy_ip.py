@@ -6,7 +6,7 @@ new Env('CF 反代优选')
 节点延迟批量筛选
 
 流程: 下载列表 -> 解析去重 -> 并发 ECH TLS1.3 握手 + HTTP GET 校验 200 x3 全过(<=2000ms)
-      -> 按国家分组按延迟升序 -> 逐个走 trojan 隧道测速, >7MB/s 收集, 每国满 5 个停
+      -> 按国家分组按延迟升序 -> 逐个直连节点反代 HTTPS 下载测速, >7MB/s 收集, 每国满 5 个停
       -> 入选 >= 5 才写 txt/csv 并上传 GitHub Release, 否则不覆盖已有结果
 
 不发送任何通知。
@@ -22,6 +22,8 @@ import csv
 import json
 import os
 import re
+import socket
+import ssl
 import sys
 import time
 import traceback
@@ -39,8 +41,6 @@ import ech_probe
 SOURCE_URL = "https://zip.cm.edu.kg/all.txt"
 COUNTRIES = ["JP", "HK", "SG"]
 PORT = 443
-TROJAN_PASSWORD = "3156d0d4-8211-43e9-8702-255e6b648a09"   # 测速走 trojan 隧道要用
-WS_PATH = "/?ed=2560"
 
 PING_ATTEMPTS = 3             # 每个节点测几次, 须全部成功, 取平均
 PING_TIMEOUT_MS = 2000        # 单次探测超时(含完整 ECH TLS1.3 握手 + HTTP 首包), 也直接作延迟上限
@@ -52,12 +52,12 @@ MIN_TOTAL = 5                 # 入选少于该值时不覆盖已有结果(也�
 ECH_QUERY_NAME = "cloudflare-ech.com"  # ECH 域名, 写死; 运行时 DoT 查它的 HTTPS 记录取 ECHConfig
 
 SPEED_MIN_MB_S = 7.0          # 速率下限, 大于该值才收集
-SPEED_TARGET_HOST = "hnd-jp-ping.vultr.com"
-SPEED_TARGET_PORT = 80
-SPEED_TARGET_PATH = "/vultr.com.100MB.bin"
+SPEED_URL_HOST = "4evergr8.ccwu.cc"   # 测速源, 经节点反代按该域名 SNI 直连 HTTPS 下载
+SPEED_URL_PORT = 443
+SPEED_URL_PATH = "/00000.zip"
 SPEED_DURATION_S = 5          # 单次测速时间窗(秒)
 SPEED_MAX_MB = 20             # 单次最多下载 MB
-SPEED_TIMEOUT_S = 10          # 建链 + 等 101 的超时
+SPEED_TIMEOUT_S = 10          # 建链 / 首包超时
 
 OUT_DIR = "."                 # 输出目录(相对脚本所在目录), "." 表示与脚本同目录
 OUT_TXT = "proxy_ip.txt"              # 上传: 反代节点榜
@@ -83,6 +83,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 PAT = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3}):(\d+)#(.*)$")
+SSL_CTX = ssl.create_default_context()
 
 ECH_LIST = None               # 启动时通过 DoT 查询 ECH_QUERY_NAME 的 HTTPS 记录得到
 PROBE_EXECUTOR = None         # ECH 探测用线程池, 大小 = PING_CONCURRENCY
@@ -136,15 +137,41 @@ async def tls_rtt(ip, port, sem):
         return sum(vals) / len(vals)
 
 
-# ---------------- 隧道测速 ----------------
+# ---------------- 直连反代下载测速 ----------------
 def speed_one(r):
-    """对单个节点走 trojan 隧道下载测速, 写入 r["mb_s"] (失败为 None)"""
-    res = ech_probe.ech_speed_probe(
-        r["ip"], SNI, TROJAN_PASSWORD, WS_PATH, r["port"], SPEED_TIMEOUT_S, ECH_LIST,
-        SPEED_TARGET_HOST, SPEED_TARGET_PORT, SPEED_DURATION_S,
-        SPEED_MAX_MB * 1024 * 1024, SPEED_TARGET_PATH)
-    r["mb_s"] = res["mb_s"] if res["ok"] else None
-    r["speed_err"] = "" if res["ok"] else (res["err"] or "fail")
+    """连节点(反代 IP)按 SPEED_URL_HOST 做 TLS 握手直连下载, 写 r['mb_s']; 失败置 None"""
+    s = None
+    try:
+        s = SSL_CTX.wrap_socket(
+            socket.create_connection((r["ip"], r["port"]), SPEED_TIMEOUT_S),
+            server_hostname=SPEED_URL_HOST)
+        s.settimeout(SPEED_TIMEOUT_S)
+        s.sendall((f"GET {SPEED_URL_PATH} HTTP/1.1\r\nHost: {SPEED_URL_HOST}\r\n"
+                   f"Range: bytes=0-{SPEED_MAX_MB * 1048576 - 1}\r\n"
+                   f"User-Agent: {UA}\r\nConnection: close\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(65536)
+            if not chunk:
+                raise ConnectionError("closed before header")
+            buf += chunk
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        line = head.split(b"\r\n", 1)[0].decode("latin1", "replace")
+        if " 200 " not in line + " " and " 206 " not in line + " ":
+            raise ConnectionError(line)
+        got, start = len(rest), time.perf_counter()
+        limit = SPEED_MAX_MB * 1048576
+        while got < limit and time.perf_counter() - start < SPEED_DURATION_S:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            got += len(chunk)
+        r["mb_s"] = round(got / 1048576 / (time.perf_counter() - start), 2)
+    except Exception:
+        r["mb_s"] = None
+    finally:
+        if s:
+            s.close()
 
 
 # ---------------- 主流程 ----------------
@@ -162,8 +189,8 @@ def main():
         print(f"  延迟上限  : <= {PING_TIMEOUT_MS} ms (ECH 握手 + GET {HTTP_CHECK_PATH} 返回 "
               f"{HTTP_EXPECT_STATUS} 测 {PING_ATTEMPTS} 次全成功取平均, "
               f"单次超时 {PING_TIMEOUT_MS} ms, 并发 {PING_CONCURRENCY})")
-        print(f"  测速      : 每国按延迟升序逐个走 trojan 隧道下载 "
-              f"{SPEED_TARGET_HOST}{SPEED_TARGET_PATH} {SPEED_DURATION_S}s, "
+        print(f"  测速      : 每国按延迟升序逐个直连节点反代下载 "
+              f"https://{SPEED_URL_HOST}{SPEED_URL_PATH} {SPEED_DURATION_S}s, "
               f"> {SPEED_MIN_MB_S} MB/s 收集, 满 {PER_COUNTRY_N} 个即停")
         print(f"  每国入选  : 至多 {PER_COUNTRY_N} 个, 全测完无达标则该国为空")
         print(f"  输出目录  : {BASE / OUT_DIR} ({OUT_TXT} / {OUT_CSV})")
@@ -292,7 +319,7 @@ def main():
             f"耗时 {fmt_dur(time.perf_counter() - t0)} | 共测 {len(rows)} 个 | "
             f"入选 {len(picked)} 个 (ECH+GET {HTTP_CHECK_PATH} 返回 {HTTP_EXPECT_STATUS} "
             f"x{PING_ATTEMPTS} 全过 <= {PING_TIMEOUT_MS}ms, "
-            f"SNI {SNI}, 测速 {SPEED_TARGET_HOST}{SPEED_TARGET_PATH})",
+            f"SNI {SNI}, 测速 https://{SPEED_URL_HOST}{SPEED_URL_PATH})",
             "",
         ]
         for tag in COUNTRIES:
