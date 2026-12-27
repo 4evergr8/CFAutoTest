@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
-"""ECH(TLS Encrypted ClientHello, RFC 9849) + TLS1.3 最小客户端 (依赖 cryptography)
+"""ECH(TLS Encrypted ClientHello, RFC 9849) + TLS1.3 最小客户端
 按 mihomo 的方式(outer SNI=public_name, 内层真实 SNI 用 HPKE 加密)向 CF 边缘 IP 发请求。
+X25519 / AES-GCM / ChaCha20-Poly1305 直接 ctypes 调系统 libcrypto(OpenSSL), 不依赖 cryptography。
 """
 import base64
+import ctypes
+import ctypes.util
 import hashlib
 import hmac
 import os
@@ -10,8 +13,220 @@ import socket
 import struct
 import time
 
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
+# ---------------- libcrypto (ctypes) 封装 ----------------
+_CRYPTO = None
+_CRYPTO_LIB = None            # 可外部指定 libcrypto 路径; None 时自动查找
+_NID_X25519 = 1034
+_CTRL_SET_IVLEN = 0x9
+_CTRL_GET_TAG = 0x10
+_CTRL_SET_TAG = 0x11
+
+
+def _bptr(data):
+    return ctypes.cast(ctypes.c_char_p(data), ctypes.c_void_p)
+
+
+def _bind(lib):
+    ci, cv, cs = ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t
+    pcs, pci = ctypes.POINTER(cs), ctypes.POINTER(ci)
+    specs = [
+        ("EVP_CIPHER_CTX_new", [], cv),
+        ("EVP_CIPHER_CTX_free", [cv], None),
+        ("EVP_aes_128_gcm", [], cv),
+        ("EVP_aes_256_gcm", [], cv),
+        ("EVP_chacha20_poly1305", [], cv),
+        ("EVP_EncryptInit_ex", [cv, cv, cv, cv, cv], ci),
+        ("EVP_EncryptUpdate", [cv, cv, pci, cv, ci], ci),
+        ("EVP_EncryptFinal_ex", [cv, cv, pci], ci),
+        ("EVP_DecryptInit_ex", [cv, cv, cv, cv, cv], ci),
+        ("EVP_DecryptUpdate", [cv, cv, pci, cv, ci], ci),
+        ("EVP_DecryptFinal_ex", [cv, cv, pci], ci),
+        ("EVP_CIPHER_CTX_ctrl", [cv, ci, ci, cv], ci),
+        ("EVP_PKEY_new_raw_private_key", [ci, cv, cv, cs], cv),
+        ("EVP_PKEY_new_raw_public_key", [ci, cv, cv, cs], cv),
+        ("EVP_PKEY_get_raw_public_key", [cv, cv, pcs], ci),
+        ("EVP_PKEY_CTX_new", [cv, cv], cv),
+        ("EVP_PKEY_CTX_free", [cv], None),
+        ("EVP_PKEY_derive_init", [cv], ci),
+        ("EVP_PKEY_derive_set_peer", [cv, cv], ci),
+        ("EVP_PKEY_derive", [cv, cv, pcs], ci),
+    ]
+    for name, argt, rt in specs:
+        fn = getattr(lib, name)
+        fn.argtypes = argt
+        fn.restype = rt
+
+
+def _lib():
+    global _CRYPTO
+    if _CRYPTO is None:
+        path = _CRYPTO_LIB or ctypes.util.find_library("crypto") or "libcrypto.so.3"
+        lib = ctypes.CDLL(path)
+        _bind(lib)
+        _CRYPTO = lib
+    return _CRYPTO
+
+
+def _ck(rv, what="openssl"):
+    if rv != 1:
+        raise RuntimeError(f"{what} failed")
+
+
+class _AEAD:
+    _FN = {"aes128": "EVP_aes_128_gcm", "aes256": "EVP_aes_256_gcm",
+           "chacha": "EVP_chacha20_poly1305"}
+    _KEYLEN = {"aes128": 16, "aes256": 32, "chacha": 32}
+
+    def __init__(self, kind, key):
+        if len(key) != self._KEYLEN[kind]:
+            raise ValueError("bad key length")
+        self.cipher = getattr(_lib(), self._FN[kind])()
+        self.key = key
+
+    def encrypt(self, nonce, data, aad=b""):
+        lib = _lib()
+        ctx = lib.EVP_CIPHER_CTX_new()
+        try:
+            _ck(lib.EVP_EncryptInit_ex(ctx, self.cipher, None, None, None))
+            _ck(lib.EVP_CIPHER_CTX_ctrl(ctx, _CTRL_SET_IVLEN, len(nonce), None))
+            _ck(lib.EVP_EncryptInit_ex(ctx, None, None, _bptr(self.key), _bptr(nonce)))
+            outl = ctypes.c_int(0)
+            if aad:
+                _ck(lib.EVP_EncryptUpdate(ctx, None, ctypes.byref(outl), _bptr(aad), len(aad)))
+            buf = ctypes.create_string_buffer(len(data) + 16)
+            n = 0
+            if data:
+                _ck(lib.EVP_EncryptUpdate(
+                    ctx, ctypes.c_void_p(ctypes.addressof(buf)), ctypes.byref(outl),
+                    _bptr(data), len(data)))
+                n = outl.value
+            fin = ctypes.c_int(0)
+            _ck(lib.EVP_EncryptFinal_ex(
+                ctx, ctypes.c_void_p(ctypes.addressof(buf) + n), ctypes.byref(fin)))
+            n += fin.value
+            tag = ctypes.create_string_buffer(16)
+            _ck(lib.EVP_CIPHER_CTX_ctrl(
+                ctx, _CTRL_GET_TAG, 16, ctypes.c_void_p(ctypes.addressof(tag))))
+            return buf.raw[:n] + tag.raw[:16]
+        finally:
+            lib.EVP_CIPHER_CTX_free(ctx)
+
+    def decrypt(self, nonce, data, aad=b""):
+        lib = _lib()
+        if len(data) < 16:
+            raise ValueError("aead data too short")
+        ct, tag = data[:-16], data[-16:]
+        ctx = lib.EVP_CIPHER_CTX_new()
+        try:
+            _ck(lib.EVP_DecryptInit_ex(ctx, self.cipher, None, None, None))
+            _ck(lib.EVP_CIPHER_CTX_ctrl(ctx, _CTRL_SET_IVLEN, len(nonce), None))
+            _ck(lib.EVP_DecryptInit_ex(ctx, None, None, _bptr(self.key), _bptr(nonce)))
+            outl = ctypes.c_int(0)
+            if aad:
+                _ck(lib.EVP_DecryptUpdate(ctx, None, ctypes.byref(outl), _bptr(aad), len(aad)))
+            buf = ctypes.create_string_buffer(len(ct) + 16)
+            n = 0
+            if ct:
+                _ck(lib.EVP_DecryptUpdate(
+                    ctx, ctypes.c_void_p(ctypes.addressof(buf)), ctypes.byref(outl),
+                    _bptr(ct), len(ct)))
+                n = outl.value
+            _ck(lib.EVP_CIPHER_CTX_ctrl(ctx, _CTRL_SET_TAG, 16, _bptr(tag)))
+            fin = ctypes.c_int(0)
+            if lib.EVP_DecryptFinal_ex(
+                    ctx, ctypes.c_void_p(ctypes.addressof(buf) + n), ctypes.byref(fin)) != 1:
+                raise ValueError("aead tag mismatch")
+            return buf.raw[:n + fin.value]
+        finally:
+            lib.EVP_CIPHER_CTX_free(ctx)
+
+
+class AESGCM:
+    def __init__(self, key):
+        self._a = _AEAD("aes128" if len(key) == 16 else "aes256", key)
+
+    def encrypt(self, nonce, data, associated_data=None):
+        return self._a.encrypt(nonce, data, associated_data or b"")
+
+    def decrypt(self, nonce, data, associated_data=None):
+        return self._a.decrypt(nonce, data, associated_data or b"")
+
+
+class ChaCha20Poly1305:
+    def __init__(self, key):
+        self._a = _AEAD("chacha", key)
+
+    def encrypt(self, nonce, data, associated_data=None):
+        return self._a.encrypt(nonce, data, associated_data or b"")
+
+    def decrypt(self, nonce, data, associated_data=None):
+        return self._a.decrypt(nonce, data, associated_data or b"")
+
+
+class X25519PublicKey:
+    def __init__(self, raw):
+        self._raw = raw
+        self._pkey = None
+
+    @classmethod
+    def from_public_bytes(cls, raw):
+        return cls(raw)
+
+    def public_bytes_raw(self):
+        return self._raw
+
+    def _key(self):
+        if self._pkey is None:
+            lib = _lib()
+            p = lib.EVP_PKEY_new_raw_public_key(
+                _NID_X25519, None, _bptr(self._raw), len(self._raw))
+            if not p:
+                raise RuntimeError("EVP_PKEY_new_raw_public_key failed")
+            self._pkey = p
+        return self._pkey
+
+
+class X25519PrivateKey:
+    def __init__(self, raw):
+        self._raw = raw
+        self._pkey = None
+
+    @classmethod
+    def generate(cls):
+        return cls(os.urandom(32))
+
+    def _key(self):
+        if self._pkey is None:
+            lib = _lib()
+            p = lib.EVP_PKEY_new_raw_private_key(_NID_X25519, None, _bptr(self._raw), 32)
+            if not p:
+                raise RuntimeError("EVP_PKEY_new_raw_private_key failed")
+            self._pkey = p
+        return self._pkey
+
+    def public_key(self):
+        lib = _lib()
+        buf = ctypes.create_string_buffer(32)
+        n = ctypes.c_size_t(32)
+        _ck(lib.EVP_PKEY_get_raw_public_key(
+            self._key(), ctypes.c_void_p(ctypes.addressof(buf)), ctypes.byref(n)))
+        return X25519PublicKey(buf.raw[:n.value])
+
+    def exchange(self, peer):
+        lib = _lib()
+        ctx = lib.EVP_PKEY_CTX_new(self._key(), None)
+        if not ctx:
+            raise RuntimeError("EVP_PKEY_CTX_new failed")
+        try:
+            _ck(lib.EVP_PKEY_derive_init(ctx))
+            _ck(lib.EVP_PKEY_derive_set_peer(ctx, peer._key()))
+            buf = ctypes.create_string_buffer(32)
+            n = ctypes.c_size_t(32)
+            _ck(lib.EVP_PKEY_derive(
+                ctx, ctypes.c_void_p(ctypes.addressof(buf)), ctypes.byref(n)))
+            return buf.raw[:n.value]
+        finally:
+            lib.EVP_PKEY_CTX_free(ctx)
 
 ECH_VERSION = 0xFE0D
 KEM_X25519_SHA256 = 0x0020
