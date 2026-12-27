@@ -5,7 +5,8 @@ new Env('CF 反代优选')
 
 节点延迟批量筛选
 
-流程: 下载列表 -> 解析去重 -> 并发 ECH TLS1.3 握手 + HTTP GET 校验 200 x3 全过(<=2000ms)
+流程: 下载列表 -> 解析去重 -> 全部节点分 3 轮平铺探测(ECH TLS1.3 握手 + HTTP GET 校验 200):
+      每轮失败/超时立即淘汰, 不进入后续轮次; 3 轮全过取平均延迟
       -> 按国家分组按延迟升序 -> 逐个直连节点反代 HTTPS 下载测速, >7MB/s 收集, 每国满 5 个停
       -> 入选 >= 5 才写 txt/csv 并上传 GitHub Release, 否则不覆盖已有结果
 
@@ -111,30 +112,19 @@ def fetch(req, timeout=NET_TIMEOUT):
 
 
 # ---------------- 并发 ECH 探测 ----------------
-async def http_probe_ms(ip, port):
-    """ECH TLS1.3 握手 + GET 校验状态码, 返回耗时(毫秒); 不合格抛异常"""
-    loop = asyncio.get_running_loop()
-    r = await loop.run_in_executor(PROBE_EXECUTOR, lambda: ech_probe.ech_http_get(
-        ip, SNI, HTTP_CHECK_PATH, port, PING_TIMEOUT_MS / 1000,
-        ECH_LIST, SNI, HTTP_EXPECT_STATUS))
-    if not r["ok"]:
-        raise ConnectionError(r["err"] or "fail")
-    return r["elapsed"]
-
-
-async def tls_rtt(ip, port, sem):
+async def probe_once(ip, port, sem):
+    """单次 ECH TLS1.3 握手 + GET 校验状态码; 超时/失败返回 None, 成功返回耗时(ms)"""
     async with sem:
-        vals = []
-        for _ in range(PING_ATTEMPTS):
-            try:
-                vals.append(await asyncio.wait_for(
-                    http_probe_ms(ip, port), PING_TIMEOUT_MS / 1000))
-            except Exception:
-                pass
-        # 测试阶段直接淘汰不稳定节点: 必须每次都成功
-        if len(vals) < PING_ATTEMPTS:
+        try:
+            loop = asyncio.get_running_loop()
+            r = await asyncio.wait_for(
+                loop.run_in_executor(PROBE_EXECUTOR, lambda: ech_probe.ech_http_get(
+                    ip, SNI, HTTP_CHECK_PATH, port, PING_TIMEOUT_MS / 1000,
+                    ECH_LIST, SNI, HTTP_EXPECT_STATUS)),
+                PING_TIMEOUT_MS / 1000)
+            return r["elapsed"] if r["ok"] else None
+        except Exception:
             return None
-        return sum(vals) / len(vals)
 
 
 # ---------------- 直连反代下载测速 ----------------
@@ -186,9 +176,9 @@ def main():
         print(f"  握手 SNI  : {SNI}")
         print(f"  国家/地区 : {', '.join(COUNTRIES)}")
         print(f"  端口      : {PORT}")
-        print(f"  延迟上限  : <= {PING_TIMEOUT_MS} ms (ECH 握手 + GET {HTTP_CHECK_PATH} 返回 "
-              f"{HTTP_EXPECT_STATUS} 测 {PING_ATTEMPTS} 次全成功取平均, "
-              f"单次超时 {PING_TIMEOUT_MS} ms, 并发 {PING_CONCURRENCY})")
+        print(f"  延迟条件  : {PING_ATTEMPTS} 轮平铺 ECH 握手 + GET {HTTP_CHECK_PATH} 返回 {HTTP_EXPECT_STATUS}, "
+              f"每轮失败/超时立即淘汰, 3 轮全过取平均 <= {PING_TIMEOUT_MS} ms, "
+              f"单次超时 {PING_TIMEOUT_MS} ms, 并发 {PING_CONCURRENCY}")
         print(f"  测速      : 每国按延迟升序逐个直连节点反代下载 "
               f"https://{SPEED_URL_HOST}{SPEED_URL_PATH} {SPEED_DURATION_S}s, "
               f"> {SPEED_MIN_MB_S} MB/s 收集, 满 {PER_COUNTRY_N} 个即停")
@@ -202,7 +192,7 @@ def main():
         stage = "获取 ECH 配置"
         global ECH_LIST, PROBE_EXECUTOR
         ECH_LIST = ech_probe.fetch_ech_config(ECH_QUERY_NAME)
-        PROBE_EXECUTOR = ThreadPoolExecutor(max_workers=PING_CONCURRENCY)
+        PROBE_EXECUTOR = ThreadPoolExecutor(max_workers=PING_CONCURRENCY * 2)
         print(f"[ECH] 已获取 {ECH_QUERY_NAME} 的 ECHConfig ({len(ECH_LIST)} 字节)\n")
 
         stage = "下载列表"
@@ -234,20 +224,37 @@ def main():
             raise RuntimeError("没有匹配到任何节点")
         print(f"[解析] 待测 {len(rows)} 个节点 (已按 ip:port 去重)\n")
 
-        # ---- 3. 并发 ECH 探测 ----
+        # ---- 3. 3 轮平铺 ECH 探测: 每轮失败即淘汰, 不进后续轮次 ----
         stage = "延迟测试"
-        async def _ping():
-            sem = asyncio.Semaphore(PING_CONCURRENCY)
-            results = await asyncio.gather(
-                *(tls_rtt(r["ip"], r["port"], sem) for r in rows))
-            for r, rtt in zip(rows, results):
-                r["ping_ms"] = rtt
-
         t_ping = time.perf_counter()
+
+        async def _ping():
+            for r in rows:
+                r["ping_ms"] = None
+                r["_vals"] = []
+            alive = list(rows)
+            for rnd in range(1, PING_ATTEMPTS + 1):
+                sem = asyncio.Semaphore(PING_CONCURRENCY)
+                vals = await asyncio.gather(
+                    *(probe_once(r["ip"], r["port"], sem) for r in alive))
+                passed = []
+                for r, ms in zip(alive, vals):
+                    if ms is None:
+                        continue
+                    r["_vals"].append(ms)
+                    passed.append(r)
+                print(f"[延迟] 第 {rnd}/{PING_ATTEMPTS} 轮: 参与 {len(alive)} -> 通过 {len(passed)} "
+                      f"-> 淘汰 {len(alive) - len(passed)}", flush=True)
+                alive = passed
+                if not alive:
+                    break
+            for r in alive:
+                r["ping_ms"] = sum(r["_vals"]) / len(r["_vals"])
+
         asyncio.run(_ping())
         lat = sorted(r["ping_ms"] for r in rows if r["ping_ms"] is not None)
         reachable = len(lat)
-        print(f"[延迟] 完成 {len(rows)} 个 | ECH 探测成功 {reachable} 个 "
+        print(f"[延迟] 完成 {len(rows)} 个 | 3 轮全过 {reachable} 个 "
               f"({reachable / len(rows) * 100:.1f}%) | 失败 {len(rows) - reachable} 个 "
               f"| 耗时 {time.perf_counter() - t_ping:.1f}s")
         if lat:
