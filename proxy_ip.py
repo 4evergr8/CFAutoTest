@@ -11,13 +11,11 @@ new Env('CF 反代优选')
 
 不发送任何通知。
 
-环境变量:
-    SNI           TLS 握手用的 SNI 域名, 必填
+环境变量(仅这四个, 均必填):
+    SNI           TLS 握手用的 SNI 域名
+    PROXY         代理, 例 127.0.0.1:7890
     GITHUB_REPO   owner/repo, 例 4evergr8/CFAutoTest
     GITHUB_TOKEN  有 repo 权限的 PAT
-    RELEASE_TAG   Release 标签, 默认 latest(固定, 每次覆盖附件)
-    RELEASE_NAME  Release 标题, 可选
-    PROXY         下载/上传用的代理, 例 192.168.123.100:7890 (先走代理, 失败再直连)
 """
 import asyncio
 import csv
@@ -45,9 +43,8 @@ TROJAN_PASSWORD = "3156d0d4-8211-43e9-8702-255e6b648a09"   # 测速走 trojan �
 WS_PATH = "/?ed=2560"
 
 PING_ATTEMPTS = 3             # 每个节点测几次, 须全部成功, 取平均
-PING_TIMEOUT_MS = 3000        # 单次探测超时(含完整 ECH TLS1.3 握手 + HTTP 首包, 别设太小)
+PING_TIMEOUT_MS = 2000        # 单次探测超时(含完整 ECH TLS1.3 握手 + HTTP 首包), 也直接作延迟上限
 PING_CONCURRENCY = 50         # 并发数(ECH 握手吃 CPU, 太高会虚高)
-LATENCY_MAX_MS = 2000         # 延迟上限, 超过的不入选(ECH TLS1.3 握手 + HTTP 耗时约 0.8-1.5s)
 HTTP_CHECK_PATH = "/"         # ECH 握手后再发一次 GET, 校验 HTTP 层是否真能访问
 HTTP_EXPECT_STATUS = 200      # 期望状态码, 不符即淘汰
 PER_COUNTRY_N = 5             # 每个国家最终取速率前 N 个
@@ -67,14 +64,13 @@ OUT_TXT = "proxy_ip.txt"              # 上传: 反代节点榜
 OUT_CSV = "proxy_ip.csv"              # 本地, 不上传
 LIST_FILE = "all.txt"
 
-SNI = os.environ.get("SNI", "").strip()            # TLS 握手用的 SNI, 必填
-GITHUB_REPO = os.environ.get("GITHUB_REPO", "")    # 例: 4evergr8/CFAutoTest
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")  # 需要 repo 权限的 PAT
-RELEASE_TAG = os.environ.get("RELEASE_TAG", "latest")
-RELEASE_NAME = os.environ.get("RELEASE_NAME", "SpeedTest Results")
-
-PROXY = os.environ.get("PROXY", "").strip()        # 例: 192.168.123.100:7890
-PROXY_URL = f"http://{PROXY}" if PROXY else ""
+SNI = os.environ["SNI"]                 # 握手用的 SNI(节点域名)
+PROXY = os.environ["PROXY"]             # 代理, 例 127.0.0.1:7890
+PROXY_URL = f"http://{PROXY}"
+GITHUB_REPO = os.environ["GITHUB_REPO"]       # owner/repo, 例 4evergr8/CFAutoTest
+GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]     # 有 repo 权限的 PAT
+RELEASE_TAG = "latest"                        # 固定 tag, 每次覆盖里面的附件
+RELEASE_NAME = "CFAutoTest Results"
 NET_TIMEOUT = 5.0             # 下载列表的单次超时(秒)
 API_TIMEOUT = 15.0            # 调用 GitHub API 的超时(秒), 上传附件留些余量
 
@@ -85,9 +81,6 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
-
-if not SNI:
-    raise SystemExit("环境变量 SNI 未设置")
 
 PAT = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3}):(\d+)#(.*)$")
 
@@ -104,34 +97,16 @@ def fmt_dur(sec):
 
 
 def fetch(req, timeout=NET_TIMEOUT):
-    """先走代理, 失败再直连, 各尝试一次。返回 (status, body, err)"""
-    plans = []
-    if PROXY_URL:
-        plans.append(({"http": PROXY_URL, "https": PROXY_URL}, "代理"))
-    plans.append(({}, "直连"))
-
-    def clone():
-        # 每次尝试都用全新的 Request, 复用同一对象会残留上一次的代理状态
-        r = urllib.request.Request(req.full_url, data=req.data, method=req.get_method())
-        for k, v in req.header_items():
-            r.add_header(k, v)
-        for k, v in getattr(req, "unredirected_hdrs", {}).items():
-            r.add_unredirected_header(k, v)
-        return r
-
-    last = None
-    for proxies, name in plans:
-        op = urllib.request.build_opener(urllib.request.ProxyHandler(proxies))
-        try:
-            with op.open(clone(), timeout=timeout) as r:
-                return r.status, r.read(), None
-        except urllib.error.HTTPError as e:
-            # 能拿到 HTTP 响应说明链路是通的, 不再换路径
-            return e.code, e.read(), None
-        except Exception as e:
-            last = e
-            print(f"[网络] {name}失败: {type(e).__name__}: {e}")
-    return None, b"", last
+    """走代理请求。返回 (status, body, err)"""
+    op = urllib.request.build_opener(urllib.request.ProxyHandler(
+        {"http": PROXY_URL, "https": PROXY_URL}))
+    try:
+        with op.open(req, timeout=timeout) as r:
+            return r.status, r.read(), None
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), None
+    except Exception as e:
+        return None, b"", e
 
 
 # ---------------- 并发 ECH 探测 ----------------
@@ -184,7 +159,7 @@ def main():
         print(f"  握手 SNI  : {SNI}")
         print(f"  国家/地区 : {', '.join(COUNTRIES)}")
         print(f"  端口      : {PORT}")
-        print(f"  延迟上限  : <= {LATENCY_MAX_MS} ms (ECH 握手 + GET {HTTP_CHECK_PATH} 返回 "
+        print(f"  延迟上限  : <= {PING_TIMEOUT_MS} ms (ECH 握手 + GET {HTTP_CHECK_PATH} 返回 "
               f"{HTTP_EXPECT_STATUS} 测 {PING_ATTEMPTS} 次全成功取平均, "
               f"单次超时 {PING_TIMEOUT_MS} ms, 并发 {PING_CONCURRENCY})")
         print(f"  测速      : 每国按延迟升序逐个走 trojan 隧道下载 "
@@ -192,14 +167,11 @@ def main():
               f"> {SPEED_MIN_MB_S} MB/s 收集, 满 {PER_COUNTRY_N} 个即停")
         print(f"  每国入选  : 至多 {PER_COUNTRY_N} 个, 全测完无达标则该国为空")
         print(f"  输出目录  : {BASE / OUT_DIR} ({OUT_TXT} / {OUT_CSV})")
-        if GITHUB_REPO and GITHUB_TOKEN:
-            print(f"  Release   : {GITHUB_REPO} @ {RELEASE_TAG}")
-        else:
-            print(f"  Release   : 未配置 (需 GITHUB_REPO / GITHUB_TOKEN)")
-        print(f"  网络代理  : {PROXY_URL or '未配置 (直连)'}")
+        print(f"  Release   : {GITHUB_REPO} @ {RELEASE_TAG}")
+        print(f"  网络代理  : {PROXY_URL}")
         print("=" * 68 + "\n")
 
-        # ---- 1. 下载列表(先代理, 失败再直连, 各一次) ----
+        # ---- 1. 下载列表 ----
         stage = "获取 ECH 配置"
         global ECH_LIST, PROBE_EXECUTOR
         ECH_LIST = ech_probe.fetch_ech_config(ECH_QUERY_NAME)
@@ -260,7 +232,7 @@ def main():
         picked = []
         for tag in COUNTRIES:
             group = [r for r in rows if r["tag"] == tag
-                     and r["ping_ms"] is not None and r["ping_ms"] <= LATENCY_MAX_MS]
+                     and r["ping_ms"] is not None and r["ping_ms"] <= PING_TIMEOUT_MS]
             group.sort(key=lambda x: x["ping_ms"])
             top = []
             for r in group:
@@ -316,87 +288,84 @@ def main():
 
         # ---- 6. 上传到 GitHub Release ----
         stage = "上传 Release"
-        if not (GITHUB_REPO and GITHUB_TOKEN):
-            print("\n[release] 未配置 GITHUB_REPO / GITHUB_TOKEN, 跳过上传")
+        lines = [
+            f"耗时 {fmt_dur(time.perf_counter() - t0)} | 共测 {len(rows)} 个 | "
+            f"入选 {len(picked)} 个 (ECH+GET {HTTP_CHECK_PATH} 返回 {HTTP_EXPECT_STATUS} "
+            f"x{PING_ATTEMPTS} 全过 <= {PING_TIMEOUT_MS}ms, "
+            f"SNI {SNI}, 测速 {SPEED_TARGET_HOST}{SPEED_TARGET_PATH})",
+            "",
+        ]
+        for tag in COUNTRIES:
+            qs = [r for r in picked if r["tag"] == tag]
+            lines.append(f"- {tag}: {len(qs)} 个")
+        if picked:
+            lines.append("")
+            for r in picked:
+                lines.append(f"`{r['ip']}:{r['port']}` {r['ping_ms']:.1f} ms "
+                             f"{r['mb_s']:.2f} MB/s [{r['tag']}]")
+        summary = "\n".join(lines)
+
+        api = f"https://api.github.com/repos/{GITHUB_REPO}"
+        hdr = {
+            "Authorization": f"Bearer {GITHUB_TOKEN}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": UA,
+        }
+
+        def gh(path, method="GET", payload=None, raw=None, ctype=None):
+            url = path if path.startswith("http") else api + path
+            data_ = raw if raw is not None else (
+                json.dumps(payload).encode() if payload is not None else None)
+            rq = urllib.request.Request(url, data=data_, method=method)
+            for k, v in hdr.items():
+                rq.add_header(k, v)
+            if ctype:
+                rq.add_header("Content-Type", ctype)
+            st_, body, err = fetch(rq, timeout=API_TIMEOUT)
+            if st_ is None:
+                raise RuntimeError(f"请求 {path} 失败: {err}")
+            return st_, body
+
+        # 取或建 release
+        st, rb = gh(f"/releases/tags/{RELEASE_TAG}")
+        if st == 200:
+            rel_id = json.loads(rb)["id"]
+            gh(f"/releases/{rel_id}", "PATCH", {"name": RELEASE_NAME, "body": summary})
+            print(f"\n[release] 复用已有 release: {RELEASE_TAG}")
         else:
-            lines = [
-                f"耗时 {fmt_dur(time.perf_counter() - t0)} | 共测 {len(rows)} 个 | "
-                f"入选 {len(picked)} 个 (ECH+GET {HTTP_CHECK_PATH} 返回 {HTTP_EXPECT_STATUS} "
-                f"x{PING_ATTEMPTS} 全过 <= {LATENCY_MAX_MS}ms, "
-                f"SNI {SNI}, 测速 {SPEED_TARGET_HOST}{SPEED_TARGET_PATH})",
-                "",
-            ]
-            for tag in COUNTRIES:
-                qs = [r for r in picked if r["tag"] == tag]
-                lines.append(f"- {tag}: {len(qs)} 个")
-            if picked:
-                lines.append("")
-                for r in picked:
-                    lines.append(f"`{r['ip']}:{r['port']}` {r['ping_ms']:.1f} ms "
-                                 f"{r['mb_s']:.2f} MB/s [{r['tag']}]")
-            summary = "\n".join(lines)
+            st, rb = gh("/releases", "POST", {
+                "tag_name": RELEASE_TAG,
+                "name": RELEASE_NAME,
+                "body": summary,
+                "draft": False,
+                "prerelease": False,
+            })
+            if st not in (200, 201):
+                raise RuntimeError(f"创建 release 失败 HTTP {st}: {rb[:200]}")
+            rel_id = json.loads(rb)["id"]
+            print(f"\n[release] 已创建 release: {RELEASE_TAG}")
 
-            api = f"https://api.github.com/repos/{GITHUB_REPO}"
-            hdr = {
-                "Authorization": f"Bearer {GITHUB_TOKEN}",
-                "Accept": "application/vnd.github+json",
-                "X-GitHub-Api-Version": "2022-11-28",
-                "User-Agent": UA,
-            }
+        # 删掉同名旧附件
+        st, rb = gh(f"/releases/{rel_id}/assets")
+        if st == 200:
+            for a in json.loads(rb):
+                if a["name"] == OUT_TXT:
+                    gh(f"/releases/assets/{a['id']}", "DELETE")
+                    print(f"[release] 删除旧附件 {a['name']}")
 
-            def gh(path, method="GET", payload=None, raw=None, ctype=None):
-                url = path if path.startswith("http") else api + path
-                data_ = raw if raw is not None else (
-                    json.dumps(payload).encode() if payload is not None else None)
-                rq = urllib.request.Request(url, data=data_, method=method)
-                for k, v in hdr.items():
-                    rq.add_header(k, v)
-                if ctype:
-                    rq.add_header("Content-Type", ctype)
-                st_, body, err = fetch(rq, timeout=API_TIMEOUT)
-                if st_ is None:
-                    raise RuntimeError(f"请求 {path} 失败: {err}")
-                return st_, body
+        # 上传新附件(仅 txt, csv 只留本地)
+        for fp in (txt_path,):
+            st, rb = gh(
+                f"https://uploads.github.com/repos/{GITHUB_REPO}"
+                f"/releases/{rel_id}/assets?name={fp.name}",
+                "POST", raw=fp.read_bytes(), ctype="application/octet-stream")
+            if st not in (200, 201):
+                raise RuntimeError(f"上传 {fp.name} 失败 HTTP {st}: {rb[:200]}")
+            print(f"[release] 已上传 {fp.name} ({fp.stat().st_size} 字节)")
 
-            # 取或建 release
-            st, rb = gh(f"/releases/tags/{RELEASE_TAG}")
-            if st == 200:
-                rel_id = json.loads(rb)["id"]
-                gh(f"/releases/{rel_id}", "PATCH", {"name": RELEASE_NAME, "body": summary})
-                print(f"\n[release] 复用已有 release: {RELEASE_TAG}")
-            else:
-                st, rb = gh("/releases", "POST", {
-                    "tag_name": RELEASE_TAG,
-                    "name": RELEASE_NAME,
-                    "body": summary,
-                    "draft": False,
-                    "prerelease": False,
-                })
-                if st not in (200, 201):
-                    raise RuntimeError(f"创建 release 失败 HTTP {st}: {rb[:200]}")
-                rel_id = json.loads(rb)["id"]
-                print(f"\n[release] 已创建 release: {RELEASE_TAG}")
-
-            # 删掉同名旧附件
-            st, rb = gh(f"/releases/{rel_id}/assets")
-            if st == 200:
-                for a in json.loads(rb):
-                    if a["name"] == OUT_TXT:
-                        gh(f"/releases/assets/{a['id']}", "DELETE")
-                        print(f"[release] 删除旧附件 {a['name']}")
-
-            # 上传新附件(仅 txt, csv 只留本地)
-            for fp in (txt_path,):
-                st, rb = gh(
-                    f"https://uploads.github.com/repos/{GITHUB_REPO}"
-                    f"/releases/{rel_id}/assets?name={fp.name}",
-                    "POST", raw=fp.read_bytes(), ctype="application/octet-stream")
-                if st not in (200, 201):
-                    raise RuntimeError(f"上传 {fp.name} 失败 HTTP {st}: {rb[:200]}")
-                print(f"[release] 已上传 {fp.name} ({fp.stat().st_size} 字节)")
-
-            print(f"[release] 下载地址: "
-                  f"https://github.com/{GITHUB_REPO}/releases/download/{RELEASE_TAG}/{OUT_TXT}")
+        print(f"[release] 下载地址: "
+              f"https://github.com/{GITHUB_REPO}/releases/download/{RELEASE_TAG}/{OUT_TXT}")
 
         print(f"\n全部完成, 用时 {fmt_dur(time.perf_counter() - t0)}")
 
