@@ -1,24 +1,25 @@
 # CFAutoTest
 
-批量筛选 Cloudflare 优选资源，结果自动上传到 GitHub Release。项目包含两个脚本，流程统一为「先获取 IP → 用环境变量 `SNI` 做 TLS 握手测延迟 → 按延迟排序取前 N」，均不测下载速度：
+批量筛选 Cloudflare 优选资源，结果自动上传到 GitHub Release。项目包含两个脚本，流程统一为「先获取 IP → 用环境变量 `SNI` 做 ECH(TLS1.3 Encrypted ClientHello) 握手并在其上发 HTTP GET 校验返回 200 → 按延迟排序取前 N」，均不测下载速度：
 
 | 脚本 | 获取 IP 的方式 | 上传 txt | 本地 csv |
 |---|---|---|---|
 | `cf_node_speedtest.py` | 下载节点列表（`ip:port#国家码`） | `proxy_ip.txt` | `proxy_ip.csv` |
 | `cf_domain_ping.py` | 下载域名列表，DoT 解析 A 记录并只保留 CF 网段 | `cf_domain.txt` / `cf_ip.txt` | `cf_domain.csv` / `cf_ip.csv` |
 
-三个上传的 txt（`cf_domain.txt`、`cf_ip.txt`、`proxy_ip.txt`）各有同名 csv 留在本地；**csv 不上传**。两个脚本的 TLS 握手都用 `server_hostname=SNI`（来自环境变量 `SNI`，**必填，留空直接报错退出**），不使用写死的域名或域名自身，也不做裸 IP / 裸 TCP 探测。
+三个上传的 txt（`cf_domain.txt`、`cf_ip.txt`、`proxy_ip.txt`）各有同名 csv 留在本地；**csv 不上传**。`cf_domain_ping.py` 的探测走 `ech_probe.py`（自实现 RFC 9849 ECH + TLS1.3 最小客户端，需 `cryptography`），外层 SNI 为 `cloudflare-ech.com`、内层真实 SNI 为环境变量 `SNI`，与 mihomo 开 ECH 时的真实链路一致；`cf_node_speedtest.py` 目前仍是普通 TLS 握手。
 
 ## 工作原理
 
 ```
-获取 IP 列表  →  并发 TLS 握手(SNI=环境变量)  →  按延迟筛选排序  →  写 txt(上传) + 同名 csv(本地)  →  上传 GitHub Release
+获取 IP 列表  →  并发 ECH TLS1.3 握手(外层 SNI=public_name, 内层真实 SNI=环境变量) + HTTP 校验  →  按延迟筛选排序  →  写 txt(上传) + 同名 csv(本地)  →  上传 GitHub Release
 ```
 
 关键点：
 
-- **延迟阶段做完整 TLS 握手**（携带 `server_hostname=SNI`），而不是裸 TCP 连接。这样能提前淘汰「端口通但不认这个域名」的假节点。
-- **统一测延迟，不测速**：两个脚本都只比较 TLS 握手耗时，按延迟升序取前 N 个。
+- **探测走完整 ECH 链路 + HTTP 校验**（`GET /` 须返回 200）。只测 TLS 会放进两类假节点：①「握手能过但边缘 IP 受限」的 IP，访问该域名会被 Cloudflare 返回 `403 error code: 1034`（Edge IP Restricted），TLS 层看不出来，HTTP 层才暴露；②被运营商随机丢包（TCP SYN 超时）的 IP，这类失败是逐连接独立的随机事件、且随时间漂移，只能靠 `PING_ATTEMPTS` 次全部成功来淘汰。
+- **ECH 的必要性**：运营商看到的只有外层 `cloudflare-ech.com`，测到的放行/屏蔽情况才与 Clash 实际使用一致。
+- **统一测延迟，不测速**：两个脚本都只比较延迟，按延迟升序取前 N 个。
 
 ## 环境变量
 
@@ -39,7 +40,7 @@ https://github.com/4evergr8/CFAutoTest/releases/download/latest/<输出文件名
 
 ## 各脚本配置与输出
 
-参数均在脚本顶部「可配置参数」区。公共参数：`PORT`（443）、`LATENCY_MAX_MS`（延迟上限）、`PING_TIMEOUT_MS`（单次握手超时）、`PING_ATTEMPTS`（每个 IP 握手次数）、`PING_CONCURRENCY`（并发数）。
+参数均在脚本顶部「可配置参数」区。公共参数：`PORT`（当前 2053，CF 非 443 HTTPS 端口，避开针对 443 的干扰）、`LATENCY_MAX_MS`（延迟上限）、`PING_TIMEOUT_MS`（单次探测超时）、`PING_ATTEMPTS`（每个 IP 探测次数）、`PING_CONCURRENCY`（并发数）。`cf_domain_ping.py` 另有 `HTTP_CHECK_PATH`（默认 `/`）、`HTTP_EXPECT_STATUS`（默认 200）、`ECH_QUERY_NAME`（默认 `cloudflare-ech.com`）：ECH 握手后发一次 `GET`，状态码不符即淘汰（ECH 被拒也淘汰）。
 
 ### cf_node_speedtest.py（反代节点）
 
@@ -50,7 +51,7 @@ https://github.com/4evergr8/CFAutoTest/releases/download/latest/<输出文件名
 
 ### cf_domain_ping.py（优选域名）
 
-DoT 解析固定用写死的 `tls://223.5.5.5`（`DNS`），`DNS_SNI=dns.alidns.com` 仅用于该 DoT 连接的证书校验；A 记录只保留 CF 官方网段。解析出的 CF IP 数量超过 `MAX_IPS_PER_DOMAIN`（默认 5）的域名直接淘汰。每个 IP 测 `PING_ATTEMPTS` 次须全部成功、取平均，域名取各 IP 最小值，再按 `LATENCY_MAX_MS`（1000）过滤取前 `TOP_N`（15）个；同时汇总全部 IP 成绩（同名 IP 取最小），按延迟升序取前 `TOP_N` 个。入选少于 `MIN_UPLOAD` 时不推送云端。
+DoT 解析固定用写死的 `tls://223.5.5.5`（`DNS`），`DNS_SNI=dns.alidns.com` 仅用于该 DoT 连接的证书校验；A 记录只保留 CF 官方网段。解析出的 CF IP 数量超过 `MAX_IPS_PER_DOMAIN`（默认 5）的域名直接淘汰。每个 IP 测 `PING_ATTEMPTS` 次须全部成功（ECH TLS1.3 握手后 `GET /` 返回 200，403/1034、ECH 被拒、超时都会被淘汰）、取平均，域名取各 IP 最小值，再按 `LATENCY_MAX_MS`（2000）过滤取前 `TOP_N`（15）个；同时汇总全部 IP 成绩（同名 IP 取最小），按延迟升序取前 `TOP_N` 个。入选少于 `MIN_UPLOAD` 时不推送云端。启动时先通过 DoT 查 `ECH_QUERY_NAME` 的 HTTPS(65) 记录取 ECHConfig。
 
 - `cf_domain.txt`（上传）：延迟最低域名，每行 `域名#域名 延迟(ms)`
 - `cf_ip.txt`（上传）：延迟最低 IP，每行 `ip:port#ip 延迟(ms)`
@@ -59,9 +60,10 @@ DoT 解析固定用写死的 `tls://223.5.5.5`（`DNS`），`DNS_SNI=dns.alidns.
 
 ## 本地运行
 
-只依赖 Python 标准库，Python 3.8+ 均可，无需安装任何第三方包。
+`cf_node_speedtest.py` 只依赖 Python 标准库；`cf_domain_ping.py` 额外依赖 `cryptography`（ECH 的 X25519/HKDF/AES-GCM）与同目录的 `ech_probe.py`，Python 3.8+。`cf_domain_ping.py` 的延迟口径是「ECH TLS1.3 完整握手 + HTTP 首包」，比纯 TLS 握手大约多一倍，所以 `LATENCY_MAX_MS` 与 `PING_TIMEOUT_MS` 相应调大（2000 / 3000）。
 
 ```bash
+pip install cryptography
 set SNI=your.domain.com
 python cf_node_speedtest.py
 python cf_domain_ping.py
