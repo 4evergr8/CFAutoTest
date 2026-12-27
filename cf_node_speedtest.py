@@ -3,38 +3,33 @@
 cron: 0 2,7,12,17,22 * * *
 new Env('CF 反代优选')
 
-节点延迟 + 下载速度批量筛选
+节点延迟批量筛选
 
-流程: 下载列表 -> 解析去重 -> 并发 TCP 延迟 -> 串行下载测速 -> 写 txt/csv -> 上传 GitHub Release
+流程: 下载列表 -> 解析去重 -> 并发 TLS 握手(SNI=环境变量) -> 按国家按延迟取前 N
+      -> 写 txt/csv -> 上传 GitHub Release
 
 整个流程包在一个 try 里, 只有出错时才推送通知(成功不推)。
 需要与青龙的 notify.py 放在同一目录(默认 /ql/data/scripts/)。
 
 环境变量:
+    SNI           TLS 握手用的 SNI 域名, 必填
     GITHUB_REPO   owner/repo, 例 4evergr8/CFAutoTest
     GITHUB_TOKEN  有 repo 权限的 PAT
     RELEASE_TAG   Release 标签, 默认 latest(固定, 每次覆盖附件)
     RELEASE_NAME  Release 标题, 可选
     PROXY         下载/上传用的代理, 例 192.168.123.100:7890 (先走代理, 失败再直连)
-
-用法:
-    python cf_node_speedtest.py            # 全量跑
-    python cf_node_speedtest.py --limit 20 # 只跑前 20 个(用于试跑)
 """
-import argparse
 import asyncio
 import csv
 import json
 import os
 import re
-import socket
 import ssl
 import sys
 import time
 import traceback
 import urllib.error
 import urllib.request
-from urllib.parse import urlparse
 from pathlib import Path
 
 # ============================================================
@@ -48,29 +43,23 @@ PORT = 443
 LATENCY_MAX_MS = 800          # TLS 握手耗时上限(注意: 含 TLS, 比纯 TCP RTT 大 3-5 倍)
 PING_TIMEOUT_MS = 1000        # 单次 TLS 握手超时
 PING_ATTEMPTS = 3             # 每个 IP 尝试次数, 取最小值
-PING_CONCURRENCY = 50         # 延迟阶段并发数(TLS 握手吃 CPU, 太高会虚高)
-
-TEST_URL = "https://4evergr8.ccwu.cc/00000.zip"
-SPEED_MIN_MBPS = 7.0          # 主阈值: 达到即算合格
-LOW_SPEED_MIN_MBPS = 5.0      # 低速阈值: 该国凑不满时用它兜底补齐
-MAX_PER_COUNTRY = 5           # 单个国家码凑够 N 个后, 立即跳到下一个国家码
-MIN_TOTAL = 7                 # 总数低于该值视为本轮失败: 不上传 Release, 直接报错
-SPEED_MAX_BYTES = 25 * 1024 * 1024
+PING_CONCURRENCY = 50         # 并发数(TLS 握手吃 CPU, 太高会虚高)
+PER_COUNTRY_N = 5             # 每个国家按延迟取前 N 个
+MIN_TOTAL = 7                 # 总数低于该值视为本轮失败: 不上传 Release
 VERIFY_TLS = True             # 是否校验证书
 
-EARLY_STOP_SEC = 5.0          # 单次测速最长等待时间, 超时即放弃(兼作 socket 超时)
-
 OUT_DIR = "."                 # 输出目录(相对脚本所在目录), "." 表示与脚本同目录
-OUT_TXT = "result.txt"
-OUT_CSV = "result.csv"
+OUT_TXT = "proxy_ip.txt"              # 上传: 反代节点榜
+OUT_CSV = "proxy_ip.csv"              # 本地, 不上传
 LIST_FILE = "all.txt"
 
-GITHUB_REPO = os.environ.get("GITHUB_REPO", "")        # 例: 4evergr8/CFAutoTest
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")      # 需要 repo 权限的 PAT
-RELEASE_TAG = os.environ.get("RELEASE_TAG", "latest")  # 固定 tag, 每次覆盖里面的附件
+SNI = os.environ.get("SNI", "").strip()            # TLS 握手用的 SNI, 必填
+GITHUB_REPO = os.environ.get("GITHUB_REPO", "")    # 例: 4evergr8/CFAutoTest
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")  # 需要 repo 权限的 PAT
+RELEASE_TAG = os.environ.get("RELEASE_TAG", "latest")
 RELEASE_NAME = os.environ.get("RELEASE_NAME", "SpeedTest Results")
 
-PROXY = os.environ.get("PROXY", "").strip()            # 例: 192.168.123.100:7890
+PROXY = os.environ.get("PROXY", "").strip()        # 例: 192.168.123.100:7890
 PROXY_URL = f"http://{PROXY}" if PROXY else ""
 NET_TIMEOUT = 5.0             # 下载列表的单次超时(秒)
 API_TIMEOUT = 15.0            # 调用 GitHub API 的超时(秒), 上传附件留些余量
@@ -83,7 +72,9 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-HOST = urlparse(TEST_URL).hostname
+if not SNI:
+    raise SystemExit("环境变量 SNI 未设置")
+
 PAT = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3}):(\d+)#(.*)$")
 
 # 延迟阶段就做完整 TLS 握手(带 SNI), 提前筛掉「TCP 通但不认这个域名」的节点
@@ -140,7 +131,7 @@ async def tls_rtt(ip, port, sem):
             t0 = time.perf_counter()
             try:
                 _, w = await asyncio.wait_for(
-                    asyncio.open_connection(ip, port, ssl=TLS_CTX, server_hostname=HOST),
+                    asyncio.open_connection(ip, port, ssl=TLS_CTX, server_hostname=SNI),
                     PING_TIMEOUT_MS / 1000
                 )
                 dt = (time.perf_counter() - t0) * 1000
@@ -156,104 +147,22 @@ async def tls_rtt(ip, port, sem):
         return best
 
 
-# ---------------- 串行下载测速 ----------------
-def speed_test(ip, port):
-    res = {"speed": None, "bytes": 0, "ttfb": None, "status": ""}
-    sock = ss = None
-    try:
-        # 所有 socket 操作都以提前终止时间为上限, 不再单独设总超时
-        sock = socket.create_connection((ip, port), timeout=EARLY_STOP_SEC)
-        sock.settimeout(EARLY_STOP_SEC)
-
-        ctx = ssl.create_default_context()
-        if not VERIFY_TLS:
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-        ss = ctx.wrap_socket(sock, server_hostname=HOST)
-        ss.settimeout(EARLY_STOP_SEC)
-
-        req = (
-            f"GET {urlparse(TEST_URL).path} HTTP/1.1\r\n"
-            f"Host: {HOST}\r\n"
-            f"User-Agent: {UA}\r\n"
-            f"Accept: */*\r\n"
-            f"Range: bytes=0-{SPEED_MAX_BYTES - 1}\r\n"
-            f"Connection: close\r\n\r\n"
-        )
-        ss.sendall(req.encode())
-
-        buf = b""
-        try:
-            while b"\r\n\r\n" not in buf:
-                d = ss.recv(4096)
-                if not d:
-                    break
-                buf += d
-        except socket.timeout:
-            res["status"] = "ttfb_timeout"
-            return res
-        head, _, rest = buf.partition(b"\r\n\r\n")
-        code = head.split(b"\r\n")[0].decode(errors="ignore") if head else ""
-        if " 2" not in code:
-            res["status"] = code[:30] or "no_response"
-            return res
-
-        n = len(rest)
-        t_start = time.perf_counter()
-        aborted = False
-        while n < SPEED_MAX_BYTES:
-            if time.perf_counter() - t_start > EARLY_STOP_SEC:
-                aborted = True
-                break
-            try:
-                d = ss.recv(65536)
-            except socket.timeout:
-                break
-            if not d:
-                break
-            n += len(d)
-
-        el = time.perf_counter() - t_start
-        res["bytes"] = n
-        if n > 0 and el > 0.02:
-            res["speed"] = n / el / 1024 / 1024
-        res["status"] = "early_stop" if aborted else ("partial" if n < SPEED_MAX_BYTES else "ok")
-    except Exception as e:
-        res["status"] = f"{type(e).__name__}"
-    finally:
-        for s in (ss, sock):
-            try:
-                if s:
-                    s.close()
-            except Exception:
-                pass
-    return res
-
-
 # ---------------- 主流程 ----------------
 def main():
     try:
-        # ---- 0. 参数与横幅 ----
         stage = "启动"
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--limit", type=int, default=0, help="只测前 N 个节点, 0=全量")
-        args = ap.parse_args()
-
-        est_one = EARLY_STOP_SEC + 1.5
         t0 = time.perf_counter()
 
         print("=" * 68)
-        print("节点批量测速")
-        print(f"  测速目标  : {TEST_URL}")
+        print("节点延迟筛选")
+        print(f"  列表来源  : {SOURCE_URL}")
+        print(f"  握手 SNI  : {SNI}")
         print(f"  国家/地区 : {', '.join(COUNTRIES)}")
         print(f"  端口      : {PORT}")
-        print(f"  延迟筛选  : <= {LATENCY_MAX_MS} ms "
+        print(f"  延迟上限  : <= {LATENCY_MAX_MS} ms "
               f"(TLS 握手 {PING_ATTEMPTS} 次取最小, 单次超时 {PING_TIMEOUT_MS} ms, "
               f"并发 {PING_CONCURRENCY})")
-        print(f"  速度阈值  : >= {SPEED_MIN_MBPS} MB/s (凑不满时用 >= {LOW_SPEED_MIN_MBPS} MB/s 补齐)")
-        print(f"  单次样本  : {SPEED_MAX_BYTES // 1024 // 1024} MB")
-        print(f"  提前终止  : {EARLY_STOP_SEC:.1f} s (超时即放弃, 兼作 socket 超时)")
-        print(f"  每国配额  : {MAX_PER_COUNTRY} 个")
+        print(f"  每国入选  : 按延迟升序取前 {PER_COUNTRY_N} 个")
         print(f"  输出目录  : {BASE / OUT_DIR} ({OUT_TXT} / {OUT_CSV})")
         if GITHUB_REPO and GITHUB_TOKEN:
             print(f"  Release   : {GITHUB_REPO} @ {RELEASE_TAG}")
@@ -261,8 +170,6 @@ def main():
             print(f"  Release   : 未配置 (需 GITHUB_REPO / GITHUB_TOKEN)")
         print(f"  网络代理  : {PROXY_URL or '未配置 (直连)'}")
         print("=" * 68 + "\n")
-
-        qualified = []
 
         # ---- 1. 下载列表(先代理, 失败再直连, 各一次) ----
         stage = "下载列表"
@@ -292,8 +199,6 @@ def main():
                 rows.append({"ip": ip, "port": port, "tag": tag})
         if not rows:
             raise RuntimeError("没有匹配到任何节点")
-        if args.limit:
-            rows = rows[: args.limit]
         print(f"[解析] 待测 {len(rows)} 个节点 (已按 ip:port 去重)\n")
 
         # ---- 3. 并发 TLS 握手延迟 ----
@@ -316,189 +221,73 @@ def main():
             print(f"[延迟] 分布 min {lat[0]:.1f} / 中位 {lat[len(lat) // 2]:.1f} / "
                   f"p90 {lat[int(len(lat) * 0.9) - 1]:.1f} ms")
 
-        # ---- 4. 按延迟筛选 ----
+        # ---- 4. 按国家分组, 每国按延迟升序取前 N ----
         stage = "延迟筛选"
-        targets = [r for r in rows
-                   if r["ping_ms"] is not None and r["ping_ms"] <= LATENCY_MAX_MS]
-        print(f"[筛选] 延迟 <= {LATENCY_MAX_MS}ms: {len(targets)} 个 "
-              f"(占可达节点 {len(targets) / max(1, reachable) * 100:.1f}%)")
+        picked = []
         for tag in COUNTRIES:
+            group = [r for r in rows if r["tag"] == tag
+                     and r["ping_ms"] is not None and r["ping_ms"] <= LATENCY_MAX_MS]
+            group.sort(key=lambda x: x["ping_ms"])
+            top = group[:PER_COUNTRY_N]
+            for r in top:
+                r["selected"] = True
+            picked.extend(top)
             n_all = sum(1 for r in rows if r["tag"] == tag)
-            n_ok = sum(1 for r in targets if r["tag"] == tag)
-            print(f"         {tag}: 候选 {n_all} 个 -> 通过 {n_ok} 个")
+            print(f"         {tag}: 候选 {n_all} 个 -> 通过 {len(group)} 个 -> 取前 {len(top)} 个")
         print()
 
-        # ---- 5. 逐国测速 ----
-        stage = "测速"
+        # ---- 5. 写文件 ----
+        stage = "写文件"
         out_dir = BASE / OUT_DIR
         out_dir.mkdir(parents=True, exist_ok=True)
-        csv_path = out_dir / OUT_CSV
         txt_path = out_dir / OUT_TXT
-        csv_f = csv_path.open("w", encoding="utf-8-sig", newline="")
-        writer = csv.writer(csv_f)
-        writer.writerow(["ip", "port", "tag", "ping_ms", "speed_MBps",
-                         "bytes_MB", "status", "qualified"])
+        csv_path = out_dir / OUT_CSV
 
-        for ci, tag in enumerate(COUNTRIES, 1):
-            group = [r for r in targets if r["tag"] == tag]
-            if not group:
-                print(f"[{ci}/{len(COUNTRIES)}] {tag}: 无符合条件的候选, 跳过\n", flush=True)
-                continue
-
-            print(f"{'-' * 68}")
-            print(f"[{ci}/{len(COUNTRIES)}] {tag} | 候选 {len(group)} 个 "
-                  f"| 目标 {MAX_PER_COUNTRY} 个 | 最坏耗时约 {fmt_dur(len(group) * est_one)}")
-            print(f"{'-' * 68}", flush=True)
-
-            hit = 0
-            speeds_here = []
-            c_start = time.perf_counter()
-
-            for i, r in enumerate(group, 1):
-                if hit >= MAX_PER_COUNTRY:
-                    rest = len(group) - i + 1
-                    print(f"  >> {tag} 已凑够 {hit} 个, 跳过剩余 {rest} 个, 进入下一个国家 "
-                          f"(本段用时 {fmt_dur(time.perf_counter() - c_start)})", flush=True)
-                    for rr in group[i - 1:]:
-                        rr["skipped"] = "country_quota"
-                    break
-
-                res = speed_test(r["ip"], r["port"])
-                r.update(res)
-                q = res["speed"] is not None and res["speed"] >= SPEED_MIN_MBPS
-                r["qualified"] = q
-                if q:
-                    qualified.append(r)
-                    hit += 1
-                if res["speed"] is not None:
-                    speeds_here.append(res["speed"])
-
-                sp = f"{res['speed']:.2f} MB/s" if res["speed"] is not None else "-"
-                mark = " *" if q else "  "
-                print(f"[{tag} {i:>3}/{len(group)}] {r['ip']:<16} "
-                      f"延迟{r['ping_ms']:>6.1f}ms {sp:>11}{mark} "
-                      f"命中 {hit}/{MAX_PER_COUNTRY} [{res['status']}] "
-                      f"累计 {fmt_dur(time.perf_counter() - t0)}", flush=True)
-
-                writer.writerow([r["ip"], r["port"], r["tag"],
-                                 f"{r['ping_ms']:.1f}",
-                                 f"{res['speed']:.2f}" if res["speed"] is not None else "",
-                                 f"{res['bytes'] / 1024 / 1024:.2f}",
-                                 res["status"], "Y" if q else "N"])
-                csv_f.flush()
-
-                if i % 20 == 0 and hit < MAX_PER_COUNTRY:
-                    used = time.perf_counter() - c_start
-                    avg = sum(speeds_here) / len(speeds_here) if speeds_here else 0.0
-                    print(f"    ── {tag} {i}/{len(group)} | 命中 {hit}/{MAX_PER_COUNTRY} "
-                          f"| 命中率 {hit / i * 100:.1f}% | 本段均值 {avg:.2f} MB/s "
-                          f"| 已用 {fmt_dur(used)} "
-                          f"| 预计还需 {fmt_dur(used / i * (len(group) - i))}", flush=True)
-
-            # 该国全部测完仍未凑够, 用低速阈值从高到低补齐
-            if hit < MAX_PER_COUNTRY:
-                main_hit = hit
-                cand = [r for r in group
-                        if r.get("speed") is not None
-                        and LOW_SPEED_MIN_MBPS <= r["speed"] < SPEED_MIN_MBPS]
-                cand.sort(key=lambda x: -x["speed"])
-                picked = cand[: MAX_PER_COUNTRY - hit]
-                for r in picked:
-                    r["fallback"] = True
-                    qualified.append(r)
-                hit += len(picked)
-                print(f"  >> {tag} 全部 {len(group)} 个测完, 主阈值达标 {main_hit} 个, "
-                      f"低速阈值补 {len(picked)} 个, 共 {hit}/{MAX_PER_COUNTRY}"
-                      + ("" if hit >= MAX_PER_COUNTRY else " (仍不足)"), flush=True)
-
-        # ---- 6. 重写 csv(补上低速补齐标记) 并写 txt ----
-        stage = "写文件"
-        csv_f.close()
-        with csv_path.open("w", encoding="utf-8-sig", newline="") as f2:
-            w2 = csv.writer(f2)
-            w2.writerow(["ip", "port", "tag", "ping_ms", "speed_MBps",
-                         "bytes_MB", "status", "qualified"])
+        with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["ip", "port", "tag", "ping_ms", "selected"])
             for r in rows:
-                if "speed" not in r:
-                    if r.get("skipped"):
-                        status = r["skipped"]
-                    elif r["ping_ms"] is None:
-                        status = "ping_fail"
-                    else:
-                        status = "latency_skip"
-                    w2.writerow([r["ip"], r["port"], r["tag"],
-                                 f"{r['ping_ms']:.1f}" if r["ping_ms"] is not None else "",
-                                 "", "", status, "N"])
-                    continue
-                mark = "Y" if r.get("qualified") else ("L" if r.get("fallback") else "N")
-                w2.writerow([r["ip"], r["port"], r["tag"],
-                             f"{r['ping_ms']:.1f}",
-                             f"{r['speed']:.2f}" if r["speed"] is not None else "",
-                             f"{r['bytes'] / 1024 / 1024:.2f}",
-                             r["status"], mark])
+                w.writerow([r["ip"], r["port"], r["tag"],
+                            f"{r['ping_ms']:.1f}" if r["ping_ms"] is not None else "",
+                            "Y" if r.get("selected") else "N"])
 
-        qualified.sort(key=lambda x: -x["speed"])
         with txt_path.open("w", encoding="utf-8") as f:
-            for r in qualified:
-                f.write(f"{r['ip']}:{r['port']}#{r['tag']} {r['ip']} {r['speed']:.2f}\n")
+            for r in picked:
+                f.write(f"{r['ip']}:{r['port']}#{r['tag']} {r['ip']} {r['ping_ms']:.1f}\n")
 
-        # ---- 7. 汇总 ----
-        total_mb = sum(r.get("bytes", 0) for r in rows) / 1024 / 1024
-        size_str = f"{total_mb:.0f} MB" if total_mb < 1024 else f"{total_mb / 1024:.2f} GB"
-        n_low = sum(1 for r in qualified if r.get("fallback"))
-        print(f"\n{'=' * 68}")
-        print(f"完成 | 总耗时 {fmt_dur(time.perf_counter() - t0)} | 总下载 {size_str}")
-        print(f"入选节点: {len(qualified)} 个 "
-              f"(主阈值 >= {SPEED_MIN_MBPS}: {len(qualified) - n_low} 个, "
-              f"低速补齐 >= {LOW_SPEED_MIN_MBPS}: {n_low} 个)")
-        print(f"{'国家':<8}{'入选':>6}{'其中低速':>10}{'最快':>10}{'已测':>8}")
-        for tag in COUNTRIES:
-            qs = [r for r in qualified if r["tag"] == tag]
-            tested = sum(1 for r in rows if r["tag"] == tag and "speed" in r)
-            low = sum(1 for r in qs if r.get("fallback"))
-            if not qs:
-                print(f"{tag:<8}{0:>6}{0:>10}{'-':>10}{tested:>8}")
-                continue
-            print(f"{tag:<8}{len(qs):>6}{low:>10}{max(r['speed'] for r in qs):>10.2f}{tested:>8}")
-        print("=" * 68)
+        print(f"{'=' * 68}")
+        for i, r in enumerate(picked, 1):
+            print(f"  {i:>2}. {r['ip']}:{r['port']}#{r['tag']} "
+                  f"{r['ping_ms']:>7.1f} ms [{r['tag']}]")
+        print(f"{'=' * 68}")
+        print(f"完成 | 总耗时 {fmt_dur(time.perf_counter() - t0)} | "
+              f"共测 {len(rows)} 个 | 入选 {len(picked)} 个")
         print(f"txt: {txt_path}")
-        print(f"csv: {csv_path}")
+        print(f"csv(本地): {csv_path}")
 
-        # ---- 7.5 总数校验: 不够就放弃更新 ----
+        # ---- 6. 总数校验: 不够就放弃更新 ----
         stage = "结果校验"
-        if len(qualified) < MIN_TOTAL:
+        if len(picked) < MIN_TOTAL:
             raise RuntimeError(
-                f"本轮仅收集到 {len(qualified)} 个节点 (< {MIN_TOTAL}), 放弃更新 Release")
+                f"本轮仅入选 {len(picked)} 个 (< {MIN_TOTAL}), 放弃更新 Release")
 
-        # ---- 8. 上传到 GitHub Release ----
+        # ---- 7. 上传到 GitHub Release ----
         stage = "上传 Release"
         if not (GITHUB_REPO and GITHUB_TOKEN):
             print("\n[release] 未配置 GITHUB_REPO / GITHUB_TOKEN, 跳过上传")
         else:
-            tested_all = sum(1 for r in rows if "speed" in r)
             lines = [
-                f"耗时 {fmt_dur(time.perf_counter() - t0)} | 已测 {tested_all} 个 "
-                f"| 下载 {size_str}",
-                f"入选节点 {len(qualified)} 个 "
-                f"(主阈值 >= {SPEED_MIN_MBPS}: {len(qualified) - n_low} 个, "
-                f"低速补齐 >= {LOW_SPEED_MIN_MBPS}: {n_low} 个)",
+                f"耗时 {fmt_dur(time.perf_counter() - t0)} | 共测 {len(rows)} 个 | "
+                f"入选 {len(picked)} 个 (TLS 握手 <= {LATENCY_MAX_MS}ms, SNI {SNI})",
                 "",
             ]
             for tag in COUNTRIES:
-                qs = [r for r in qualified if r["tag"] == tag]
-                low = sum(1 for r in qs if r.get("fallback"))
-                lines.append(f"- {tag}: {len(qs)} 个" + (f" (含低速 {low} 个)" if low else ""))
-            if qualified:
+                qs = [r for r in picked if r["tag"] == tag]
+                lines.append(f"- {tag}: {len(qs)} 个")
+            if picked:
                 lines.append("")
-                for r in qualified[:30]:
-                    flag = " (低速)" if r.get("fallback") else ""
-                    lines.append(f"`{r['ip']}:{r['port']}` {r['speed']:.2f} MB/s "
-                                 f"[{r['tag']}]{flag}")
-                if len(qualified) > 30:
-                    lines.append(f"... 其余 {len(qualified) - 30} 个见附件 result.txt")
-            else:
-                lines.append("")
-                lines.append("本轮无节点达到速度阈值")
+                for r in picked:
+                    lines.append(f"`{r['ip']}:{r['port']}` {r['ping_ms']:.1f} ms [{r['tag']}]")
             summary = "\n".join(lines)
 
             api = f"https://api.github.com/repos/{GITHUB_REPO}"
@@ -511,17 +300,17 @@ def main():
 
             def gh(path, method="GET", payload=None, raw=None, ctype=None):
                 url = path if path.startswith("http") else api + path
-                data = raw if raw is not None else (
+                data_ = raw if raw is not None else (
                     json.dumps(payload).encode() if payload is not None else None)
-                rq = urllib.request.Request(url, data=data, method=method)
+                rq = urllib.request.Request(url, data=data_, method=method)
                 for k, v in hdr.items():
                     rq.add_header(k, v)
                 if ctype:
                     rq.add_header("Content-Type", ctype)
-                st, body, err = fetch(rq, timeout=API_TIMEOUT)
-                if st is None:
+                st_, body, err = fetch(rq, timeout=API_TIMEOUT)
+                if st_ is None:
                     raise RuntimeError(f"请求 {path} 失败: {err}")
-                return st, body
+                return st_, body
 
             # 取或建 release
             st, rb = gh(f"/releases/tags/{RELEASE_TAG}")
@@ -546,12 +335,12 @@ def main():
             st, rb = gh(f"/releases/{rel_id}/assets")
             if st == 200:
                 for a in json.loads(rb):
-                    if a["name"] in (OUT_TXT, OUT_CSV):
+                    if a["name"] == OUT_TXT:
                         gh(f"/releases/assets/{a['id']}", "DELETE")
                         print(f"[release] 删除旧附件 {a['name']}")
 
-            # 上传新附件
-            for fp in (txt_path, csv_path):
+            # 上传新附件(仅 txt, csv 只留本地)
+            for fp in (txt_path,):
                 st, rb = gh(
                     f"https://uploads.github.com/repos/{GITHUB_REPO}"
                     f"/releases/{rel_id}/assets?name={fp.name}",
@@ -568,14 +357,12 @@ def main():
     except Exception as e:
         # ---- 唯一的通知: 只在出错时推送 ----
         stage = locals().get("stage", "启动")
-        qual = locals().get("qualified") or []
+        picked = locals().get("picked") or []
         rows = locals().get("rows") or []
-        tested = sum(1 for r in rows if isinstance(r, dict) and "speed" in r)
-
         title = f"节点测速失败 [{stage}]"
         body = (
             f"{type(e).__name__}: {e}\n"
-            f"阶段: {stage} | 已测: {tested} 个 | 已产出: {len(qual)} 个\n\n"
+            f"阶段: {stage} | 已测: {len(rows)} 个 | 已产出: {len(picked)} 个\n\n"
             f"{traceback.format_exc()[-800:]}"
         )
         print(f"\n[异常] {title}")
