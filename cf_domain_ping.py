@@ -49,7 +49,7 @@ PING_ATTEMPTS = 3             # 每个 IP 测几次, 取平均值作为该 IP �
 PING_TIMEOUT_MS = 2000        # 单次 TLS 握手超时(含完整握手, 别设太小)
 PING_CONCURRENCY = 50         # 并发数(TLS 握手吃 CPU, 太高会虚高)
 
-LATENCY_MAX_MS = 800          # 延迟上限, 超过的不入选(含 TLS, 比纯 RTT 大 3-5 倍)
+LATENCY_MAX_MS = 1000         # 延迟上限, 超过的不入选(含 TLS, 比纯 RTT 大 3-5 倍)
 TOP_N = 15                   # 最终取前几个
 MIN_UPLOAD = 5               # 入选少于此数量时不推送云端
 
