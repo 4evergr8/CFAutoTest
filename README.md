@@ -152,10 +152,9 @@ new Env('CF 节点测速')
 
 ### 稳定性筛选（测试阶段就淘汰坏节点）
 
-每个 IP 握手 `PING_ATTEMPTS` 次（默认 3），两个淘汰条件**在测速阶段直接生效**：
+每个 IP 握手 `PING_ATTEMPTS` 次（默认 3），淘汰条件**在测速阶段直接生效**：
 
-1. **必须每次都成功**：`len(vals) < PING_ATTEMPTS` 即淘汰。任一次握手超时或失败，该 IP 不参与排名。
-2. **抖动不能过大**：`max(vals) - min(vals) > PING_JITTER_MAX_MS`（默认 150ms）即淘汰。
+- **必须每次都成功**：`len(vals) < PING_ATTEMPTS` 即淘汰。任一次握手超时或失败，该 IP 不参与排名。
 
 存活的 IP 取各次延迟的**平均值**作为成绩；一个域名解析到多个 IP 时，取其中成绩最优的那个。可用的域名再按 `LATENCY_MAX_MS`（默认 800ms）过滤，按成绩升序取前 `TOP_N`（默认 15）个。
 
@@ -171,7 +170,7 @@ new Env('CF 节点测速')
 | `ok` | 通过稳定性筛选并测出延迟 |
 | `not_cf` | A 记录均不在 CF 网段 |
 | `dns_*` | DoT 解析失败（后缀为异常类型） |
-| `TimeoutError` / 其他异常名 | 该域名所有 IP 握手均失败或抖动淘汰 |
+| `TimeoutError` / 其他异常名 | 该域名所有 IP 握手均失败 |
 | `fail` | 失败但未捕获到具体异常类型 |
 
 ### 特有配置
@@ -184,7 +183,6 @@ new Env('CF 节点测速')
 | `DNS_TIMEOUT` | `5.0` | 单次解析超时（秒） |
 | `DNS_CONCURRENCY` | `10` | 解析并发，太高会被限流 |
 | `PING_ATTEMPTS` | `3` | 每个 IP 握手次数，**必须全部成功** |
-| `PING_JITTER_MAX_MS` | `150` | 抖动上限（最慢减最快），超过即淘汰 |
 | `PING_TIMEOUT_MS` | `2000` | 单次握手超时 |
 | `PING_CONCURRENCY` | `50` | 握手并发 |
 | `LATENCY_MAX_MS` | `800` | 平均延迟上限 |
