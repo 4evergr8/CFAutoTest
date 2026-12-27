@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-cron: 0 2,7,12,17,22 * * *
+cron: 15 */8 * * *
 new Env('CF 反代优选')
 
 节点延迟批量筛选
 
-流程: 下载列表 -> 解析去重 -> 并发 TLS 握手(SNI=环境变量) -> 按国家按延迟取前 N
-      -> 写 txt/csv -> 上传 GitHub Release
+流程: 下载列表 -> 解析去重 -> 并发 ECH TLS1.3 握手 x3(任一次 >1000ms 淘汰)
+      -> 按国家分组按延迟升序 -> 逐个走 trojan 隧道测速, >7MB/s 收集, 每国满 5 个停
+      -> 入选 >= 5 才写 txt/csv 并上传 GitHub Release, 否则不覆盖已有结果
 
-整个流程包在一个 try 里, 只有出错时才推送通知(成功不推)。
-需要与青龙的 notify.py 放在同一目录(默认 /ql/data/scripts/)。
+不发送任何通知。
 
 环境变量:
     SNI           TLS 握手用的 SNI 域名, 必填
@@ -24,13 +24,15 @@ import csv
 import json
 import os
 import re
-import ssl
 import sys
 import time
 import traceback
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import ech_probe
 
 # ============================================================
 #                      可配置参数
@@ -39,14 +41,24 @@ from pathlib import Path
 SOURCE_URL = "https://zip.cm.edu.kg/all.txt"
 COUNTRIES = ["JP", "HK", "SG"]
 PORT = 443
+TROJAN_PASSWORD = "3156d0d4-8211-43e9-8702-255e6b648a09"   # 测速走 trojan 隧道要用
+WS_PATH = "/?ed=2560"
 
-LATENCY_MAX_MS = 800          # TLS 握手耗时上限(注意: 含 TLS, 比纯 TCP RTT 大 3-5 倍)
-PING_TIMEOUT_MS = 1000        # 单次 TLS 握手超时
-PING_ATTEMPTS = 3             # 每个 IP 尝试次数, 取最小值
-PING_CONCURRENCY = 50         # 并发数(TLS 握手吃 CPU, 太高会虚高)
-PER_COUNTRY_N = 5             # 每个国家按延迟取前 N 个
-MIN_TOTAL = 7                 # 总数低于该值视为本轮失败: 不上传 Release
-VERIFY_TLS = True             # 是否校验证书
+HANDSHAKE_ATTEMPTS = 3        # 每个节点做 3 次 ECH + SNI 握手
+HANDSHAKE_MAX_MS = 1000       # 任意一次握手超过该值即淘汰
+HANDSHAKE_TIMEOUT_MS = 3000   # 单次握手 socket 超时
+HANDSHAKE_CONCURRENCY = 50    # 握手并发数(吃 CPU, 太高会虚高)
+PER_COUNTRY_N = 5             # 每个国家最终取速率前 N 个
+MIN_TOTAL = 5                 # 入选少于该值时不覆盖已有结果(也不上传)
+ECH_QUERY_NAME = "cloudflare-ech.com"  # 用它的 HTTPS 记录取 ECHConfig
+
+SPEED_MIN_MB_S = 7.0          # 速率下限, 大于该值才收集
+SPEED_TARGET_HOST = "hnd-jp-ping.vultr.com"
+SPEED_TARGET_PORT = 80
+SPEED_TARGET_PATH = "/vultr.com.100MB.bin"
+SPEED_DURATION_S = 5          # 单次测速时间窗(秒)
+SPEED_MAX_MB = 20             # 单次最多下载 MB
+SPEED_TIMEOUT_S = 10          # 建链 + 等 101 的超时
 
 OUT_DIR = "."                 # 输出目录(相对脚本所在目录), "." 表示与脚本同目录
 OUT_TXT = "proxy_ip.txt"              # 上传: 反代节点榜
@@ -77,11 +89,8 @@ if not SNI:
 
 PAT = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3}):(\d+)#(.*)$")
 
-# 延迟阶段就做完整 TLS 握手(带 SNI), 提前筛掉「TCP 通但不认这个域名」的节点
-TLS_CTX = ssl.create_default_context()
-if not VERIFY_TLS:
-    TLS_CTX.check_hostname = False
-    TLS_CTX.verify_mode = ssl.CERT_NONE
+ECH_LIST = None               # 启动时通过 DoT 查询 ECH_QUERY_NAME 的 HTTPS 记录得到
+PROBE_EXECUTOR = None         # ECH 握手用线程池, 大小 = HANDSHAKE_CONCURRENCY
 
 
 def fmt_dur(sec):
@@ -123,28 +132,44 @@ def fetch(req, timeout=NET_TIMEOUT):
     return None, b"", last
 
 
-# ---------------- 并发 TLS 握手延迟 ----------------
+# ---------------- 并发 ECH 握手 ----------------
+async def ech_handshake_ms(ip, port):
+    """单次 ECH TLS1.3 握手, 返回耗时(毫秒); 失败或超 HANDSHAKE_MAX_MS 抛异常"""
+    loop = asyncio.get_running_loop()
+    ok, ms, err = await loop.run_in_executor(
+        PROBE_EXECUTOR, lambda: ech_probe.ech_handshake_probe(
+            ip, SNI, port, HANDSHAKE_TIMEOUT_MS / 1000, ECH_LIST))
+    if not ok:
+        raise ConnectionError(err or "fail")
+    if ms > HANDSHAKE_MAX_MS:
+        raise ConnectionError(f"slow_{ms:.0f}ms")
+    return ms
+
+
 async def tls_rtt(ip, port, sem):
     async with sem:
-        best = None
-        for _ in range(PING_ATTEMPTS):
-            t0 = time.perf_counter()
+        vals = []
+        for _ in range(HANDSHAKE_ATTEMPTS):
             try:
-                _, w = await asyncio.wait_for(
-                    asyncio.open_connection(ip, port, ssl=TLS_CTX, server_hostname=SNI),
-                    PING_TIMEOUT_MS / 1000
-                )
-                dt = (time.perf_counter() - t0) * 1000
-                w.close()
-                try:
-                    # 必须限时, SSL 关闭握手可能一直不返回, 卡死整个并发池
-                    await asyncio.wait_for(w.wait_closed(), 0.3)
-                except Exception:
-                    pass
-                best = dt if best is None else min(best, dt)
+                vals.append(await asyncio.wait_for(
+                    ech_handshake_ms(ip, port), HANDSHAKE_TIMEOUT_MS / 1000))
             except Exception:
                 pass
-        return best
+        # 3 次必须全部成功且都不超上限, 取平均
+        if len(vals) < HANDSHAKE_ATTEMPTS:
+            return None
+        return sum(vals) / len(vals)
+
+
+# ---------------- 隧道测速 ----------------
+def speed_one(r):
+    """对单个节点走 trojan 隧道下载测速, 写入 r["mb_s"] (失败为 None)"""
+    res = ech_probe.ech_speed_probe(
+        r["ip"], SNI, TROJAN_PASSWORD, WS_PATH, r["port"], SPEED_TIMEOUT_S, ECH_LIST,
+        SPEED_TARGET_HOST, SPEED_TARGET_PORT, SPEED_DURATION_S,
+        SPEED_MAX_MB * 1024 * 1024, SPEED_TARGET_PATH)
+    r["mb_s"] = res["mb_s"] if res["ok"] else None
+    r["speed_err"] = "" if res["ok"] else (res["err"] or "fail")
 
 
 # ---------------- 主流程 ----------------
@@ -154,15 +179,17 @@ def main():
         t0 = time.perf_counter()
 
         print("=" * 68)
-        print("节点延迟筛选")
+        print("节点筛选 + 测速")
         print(f"  列表来源  : {SOURCE_URL}")
         print(f"  握手 SNI  : {SNI}")
         print(f"  国家/地区 : {', '.join(COUNTRIES)}")
         print(f"  端口      : {PORT}")
-        print(f"  延迟上限  : <= {LATENCY_MAX_MS} ms "
-              f"(TLS 握手 {PING_ATTEMPTS} 次取最小, 单次超时 {PING_TIMEOUT_MS} ms, "
-              f"并发 {PING_CONCURRENCY})")
-        print(f"  每国入选  : 按延迟升序取前 {PER_COUNTRY_N} 个")
+        print(f"  握手条件  : ECH TLS1.3 握手 {HANDSHAKE_ATTEMPTS} 次全成功, "
+              f"任一次 > {HANDSHAKE_MAX_MS} ms 淘汰, 取平均")
+        print(f"  测速      : 每国按延迟升序逐个走 trojan 隧道下载 "
+              f"{SPEED_TARGET_HOST}{SPEED_TARGET_PATH} {SPEED_DURATION_S}s, "
+              f"> {SPEED_MIN_MB_S} MB/s 收集, 满 {PER_COUNTRY_N} 个即停")
+        print(f"  每国入选  : 至多 {PER_COUNTRY_N} 个, 全测完无达标则该国为空")
         print(f"  输出目录  : {BASE / OUT_DIR} ({OUT_TXT} / {OUT_CSV})")
         if GITHUB_REPO and GITHUB_TOKEN:
             print(f"  Release   : {GITHUB_REPO} @ {RELEASE_TAG}")
@@ -172,6 +199,12 @@ def main():
         print("=" * 68 + "\n")
 
         # ---- 1. 下载列表(先代理, 失败再直连, 各一次) ----
+        stage = "获取 ECH 配置"
+        global ECH_LIST, PROBE_EXECUTOR
+        ECH_LIST = ech_probe.fetch_ech_config(ECH_QUERY_NAME)
+        PROBE_EXECUTOR = ThreadPoolExecutor(max_workers=HANDSHAKE_CONCURRENCY)
+        print(f"[ECH] 已获取 {ECH_QUERY_NAME} 的 ECHConfig ({len(ECH_LIST)} 字节)\n")
+
         stage = "下载列表"
         list_path = BASE / LIST_FILE
         req = urllib.request.Request(
@@ -201,10 +234,10 @@ def main():
             raise RuntimeError("没有匹配到任何节点")
         print(f"[解析] 待测 {len(rows)} 个节点 (已按 ip:port 去重)\n")
 
-        # ---- 3. 并发 TLS 握手延迟 ----
+        # ---- 3. 并发 ECH 握手 ----
         stage = "延迟测试"
         async def _ping():
-            sem = asyncio.Semaphore(PING_CONCURRENCY)
+            sem = asyncio.Semaphore(HANDSHAKE_CONCURRENCY)
             results = await asyncio.gather(
                 *(tls_rtt(r["ip"], r["port"], sem) for r in rows))
             for r, rtt in zip(rows, results):
@@ -214,27 +247,39 @@ def main():
         asyncio.run(_ping())
         lat = sorted(r["ping_ms"] for r in rows if r["ping_ms"] is not None)
         reachable = len(lat)
-        print(f"[延迟] 完成 {len(rows)} 个 | TLS 握手成功 {reachable} 个 "
+        print(f"[延迟] 完成 {len(rows)} 个 | ECH 握手成功 {reachable} 个 "
               f"({reachable / len(rows) * 100:.1f}%) | 失败 {len(rows) - reachable} 个 "
               f"| 耗时 {time.perf_counter() - t_ping:.1f}s")
         if lat:
             print(f"[延迟] 分布 min {lat[0]:.1f} / 中位 {lat[len(lat) // 2]:.1f} / "
                   f"p90 {lat[int(len(lat) * 0.9) - 1]:.1f} ms")
 
-        # ---- 4. 按国家分组, 每国按延迟升序取前 N ----
-        stage = "延迟筛选"
+        # ---- 4. 按国家分组: 延迟升序逐个测速, > SPEED_MIN_MB_S 收集, 满 N 个即跳过 ----
+        stage = "筛选+测速"
         picked = []
         for tag in COUNTRIES:
-            group = [r for r in rows if r["tag"] == tag
-                     and r["ping_ms"] is not None and r["ping_ms"] <= LATENCY_MAX_MS]
+            group = [r for r in rows if r["tag"] == tag and r["ping_ms"] is not None]
             group.sort(key=lambda x: x["ping_ms"])
-            top = group[:PER_COUNTRY_N]
+            top = []
+            for r in group:
+                speed_one(r)
+                if r["mb_s"] is not None and r["mb_s"] > SPEED_MIN_MB_S:
+                    top.append(r)
+                    if len(top) >= PER_COUNTRY_N:
+                        break
             for r in top:
                 r["selected"] = True
             picked.extend(top)
             n_all = sum(1 for r in rows if r["tag"] == tag)
-            print(f"         {tag}: 候选 {n_all} 个 -> 通过 {len(group)} 个 -> 取前 {len(top)} 个")
+            n_tested = sum(1 for r in group if "mb_s" in r)
+            print(f"         {tag}: 候选 {n_all} -> 握手通过 {len(group)} -> 测速 {n_tested} "
+                  f"-> >{SPEED_MIN_MB_S} 入选 {len(top)}")
         print()
+
+        # 不足 MIN_TOTAL 个: 不覆盖已有结果, 直接结束
+        if len(picked) < MIN_TOTAL:
+            print(f"入选 {len(picked)} 个 (< {MIN_TOTAL}), 不覆盖已有结果, 结束")
+            return
 
         # ---- 5. 写文件 ----
         stage = "写文件"
@@ -245,40 +290,37 @@ def main():
 
         with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["ip", "port", "tag", "ping_ms", "selected"])
+            w.writerow(["ip", "port", "tag", "ping_ms", "mb_s", "selected"])
             for r in rows:
                 w.writerow([r["ip"], r["port"], r["tag"],
                             f"{r['ping_ms']:.1f}" if r["ping_ms"] is not None else "",
+                            f"{r['mb_s']:.2f}" if r.get("mb_s") is not None else "",
                             "Y" if r.get("selected") else "N"])
 
         with txt_path.open("w", encoding="utf-8") as f:
             for r in picked:
-                f.write(f"{r['ip']}:{r['port']}#{r['tag']} {r['ip']} {r['ping_ms']:.1f}\n")
+                f.write(f"{r['ip']}:{r['port']}#{r['tag']} {r['ip']} "
+                        f"{r['ping_ms']:.1f} {r['mb_s']:.1f}\n")
 
         print(f"{'=' * 68}")
         for i, r in enumerate(picked, 1):
             print(f"  {i:>2}. {r['ip']}:{r['port']}#{r['tag']} "
-                  f"{r['ping_ms']:>7.1f} ms [{r['tag']}]")
+                  f"{r['ping_ms']:>7.1f} ms  {r['mb_s']:>5.2f} MB/s [{r['tag']}]")
         print(f"{'=' * 68}")
         print(f"完成 | 总耗时 {fmt_dur(time.perf_counter() - t0)} | "
               f"共测 {len(rows)} 个 | 入选 {len(picked)} 个")
         print(f"txt: {txt_path}")
         print(f"csv(本地): {csv_path}")
 
-        # ---- 6. 总数校验: 不够就放弃更新 ----
-        stage = "结果校验"
-        if len(picked) < MIN_TOTAL:
-            raise RuntimeError(
-                f"本轮仅入选 {len(picked)} 个 (< {MIN_TOTAL}), 放弃更新 Release")
-
-        # ---- 7. 上传到 GitHub Release ----
+        # ---- 6. 上传到 GitHub Release ----
         stage = "上传 Release"
         if not (GITHUB_REPO and GITHUB_TOKEN):
             print("\n[release] 未配置 GITHUB_REPO / GITHUB_TOKEN, 跳过上传")
         else:
             lines = [
                 f"耗时 {fmt_dur(time.perf_counter() - t0)} | 共测 {len(rows)} 个 | "
-                f"入选 {len(picked)} 个 (TLS 握手 <= {LATENCY_MAX_MS}ms, SNI {SNI})",
+                f"入选 {len(picked)} 个 (ECH 握手 x{HANDSHAKE_ATTEMPTS} 全过且 <= {HANDSHAKE_MAX_MS}ms, "
+                f"SNI {SNI}, 测速 {SPEED_TARGET_HOST}{SPEED_TARGET_PATH})",
                 "",
             ]
             for tag in COUNTRIES:
@@ -287,7 +329,8 @@ def main():
             if picked:
                 lines.append("")
                 for r in picked:
-                    lines.append(f"`{r['ip']}:{r['port']}` {r['ping_ms']:.1f} ms [{r['tag']}]")
+                    lines.append(f"`{r['ip']}:{r['port']}` {r['ping_ms']:.1f} ms "
+                                 f"{r['mb_s']:.2f} MB/s [{r['tag']}]")
             summary = "\n".join(lines)
 
             api = f"https://api.github.com/repos/{GITHUB_REPO}"
@@ -355,22 +398,10 @@ def main():
         print(f"\n全部完成, 用时 {fmt_dur(time.perf_counter() - t0)}")
 
     except Exception as e:
-        # ---- 唯一的通知: 只在出错时推送 ----
         stage = locals().get("stage", "启动")
-        picked = locals().get("picked") or []
-        rows = locals().get("rows") or []
-        title = f"节点测速失败 [{stage}]"
-        body = (
-            f"{type(e).__name__}: {e}\n"
-            f"阶段: {stage} | 已测: {len(rows)} 个 | 已产出: {len(picked)} 个\n\n"
-            f"{traceback.format_exc()[-800:]}"
-        )
-        print(f"\n[异常] {title}")
-        print(body)
-
-        # from notify import send
-        # send(title, body)
-        # print("[通知] 已推送")
+        print(f"\n[异常] 节点测速失败 [{stage}]")
+        print(f"{type(e).__name__}: {e}")
+        print(traceback.format_exc()[-800:])
         sys.exit(1)
 
 
