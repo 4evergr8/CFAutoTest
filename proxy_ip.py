@@ -5,7 +5,7 @@ new Env('CF 反代优选')
 
 节点延迟批量筛选
 
-流程: 下载列表 -> 解析去重 -> 并发 ECH TLS1.3 握手 x3(任一次 >1000ms 淘汰)
+流程: 下载列表 -> 解析去重 -> 并发 ECH TLS1.3 握手 + HTTP GET 校验 200 x3 全过(<=2000ms)
       -> 按国家分组按延迟升序 -> 逐个走 trojan 隧道测速, >7MB/s 收集, 每国满 5 个停
       -> 入选 >= 5 才写 txt/csv 并上传 GitHub Release, 否则不覆盖已有结果
 
@@ -44,10 +44,12 @@ PORT = 443
 TROJAN_PASSWORD = "3156d0d4-8211-43e9-8702-255e6b648a09"   # 测速走 trojan 隧道要用
 WS_PATH = "/?ed=2560"
 
-HANDSHAKE_ATTEMPTS = 3        # 每个节点做 3 次 ECH + SNI 握手
-HANDSHAKE_MAX_MS = 1000       # 任意一次握手超过该值即淘汰
-HANDSHAKE_TIMEOUT_MS = 3000   # 单次握手 socket 超时
-HANDSHAKE_CONCURRENCY = 50    # 握手并发数(吃 CPU, 太高会虚高)
+PING_ATTEMPTS = 3             # 每个节点测几次, 须全部成功, 取平均
+PING_TIMEOUT_MS = 3000        # 单次探测超时(含完整 ECH TLS1.3 握手 + HTTP 首包, 别设太小)
+PING_CONCURRENCY = 50         # 并发数(ECH 握手吃 CPU, 太高会虚高)
+LATENCY_MAX_MS = 2000         # 延迟上限, 超过的不入选(ECH TLS1.3 握手 + HTTP 耗时约 0.8-1.5s)
+HTTP_CHECK_PATH = "/"         # ECH 握手后再发一次 GET, 校验 HTTP 层是否真能访问
+HTTP_EXPECT_STATUS = 200      # 期望状态码, 不符即淘汰
 PER_COUNTRY_N = 5             # 每个国家最终取速率前 N 个
 MIN_TOTAL = 5                 # 入选少于该值时不覆盖已有结果(也不上传)
 ECH_QUERY_NAME = "cloudflare-ech.com"  # ECH 域名, 写死; 运行时 DoT 查它的 HTTPS 记录取 ECHConfig
@@ -90,7 +92,7 @@ if not SNI:
 PAT = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3}):(\d+)#(.*)$")
 
 ECH_LIST = None               # 启动时通过 DoT 查询 ECH_QUERY_NAME 的 HTTPS 记录得到
-PROBE_EXECUTOR = None         # ECH 握手用线程池, 大小 = HANDSHAKE_CONCURRENCY
+PROBE_EXECUTOR = None         # ECH 探测用线程池, 大小 = PING_CONCURRENCY
 
 
 def fmt_dur(sec):
@@ -132,31 +134,29 @@ def fetch(req, timeout=NET_TIMEOUT):
     return None, b"", last
 
 
-# ---------------- 并发 ECH 握手 ----------------
-async def ech_handshake_ms(ip, port):
-    """单次 ECH TLS1.3 握手, 返回耗时(毫秒); 失败或超 HANDSHAKE_MAX_MS 抛异常"""
+# ---------------- 并发 ECH 探测 ----------------
+async def http_probe_ms(ip, port):
+    """ECH TLS1.3 握手 + GET 校验状态码, 返回耗时(毫秒); 不合格抛异常"""
     loop = asyncio.get_running_loop()
-    ok, ms, err = await loop.run_in_executor(
-        PROBE_EXECUTOR, lambda: ech_probe.ech_handshake_probe(
-            ip, SNI, port, HANDSHAKE_TIMEOUT_MS / 1000, ECH_LIST))
-    if not ok:
-        raise ConnectionError(err or "fail")
-    if ms > HANDSHAKE_MAX_MS:
-        raise ConnectionError(f"slow_{ms:.0f}ms")
-    return ms
+    r = await loop.run_in_executor(PROBE_EXECUTOR, lambda: ech_probe.ech_http_get(
+        ip, SNI, HTTP_CHECK_PATH, port, PING_TIMEOUT_MS / 1000,
+        ECH_LIST, SNI, HTTP_EXPECT_STATUS))
+    if not r["ok"]:
+        raise ConnectionError(r["err"] or "fail")
+    return r["elapsed"]
 
 
 async def tls_rtt(ip, port, sem):
     async with sem:
         vals = []
-        for _ in range(HANDSHAKE_ATTEMPTS):
+        for _ in range(PING_ATTEMPTS):
             try:
                 vals.append(await asyncio.wait_for(
-                    ech_handshake_ms(ip, port), HANDSHAKE_TIMEOUT_MS / 1000))
+                    http_probe_ms(ip, port), PING_TIMEOUT_MS / 1000))
             except Exception:
                 pass
-        # 3 次必须全部成功且都不超上限, 取平均
-        if len(vals) < HANDSHAKE_ATTEMPTS:
+        # 测试阶段直接淘汰不稳定节点: 必须每次都成功
+        if len(vals) < PING_ATTEMPTS:
             return None
         return sum(vals) / len(vals)
 
@@ -184,8 +184,9 @@ def main():
         print(f"  握手 SNI  : {SNI}")
         print(f"  国家/地区 : {', '.join(COUNTRIES)}")
         print(f"  端口      : {PORT}")
-        print(f"  握手条件  : ECH TLS1.3 握手 {HANDSHAKE_ATTEMPTS} 次全成功, "
-              f"任一次 > {HANDSHAKE_MAX_MS} ms 淘汰, 取平均")
+        print(f"  延迟上限  : <= {LATENCY_MAX_MS} ms (ECH 握手 + GET {HTTP_CHECK_PATH} 返回 "
+              f"{HTTP_EXPECT_STATUS} 测 {PING_ATTEMPTS} 次全成功取平均, "
+              f"单次超时 {PING_TIMEOUT_MS} ms, 并发 {PING_CONCURRENCY})")
         print(f"  测速      : 每国按延迟升序逐个走 trojan 隧道下载 "
               f"{SPEED_TARGET_HOST}{SPEED_TARGET_PATH} {SPEED_DURATION_S}s, "
               f"> {SPEED_MIN_MB_S} MB/s 收集, 满 {PER_COUNTRY_N} 个即停")
@@ -202,7 +203,7 @@ def main():
         stage = "获取 ECH 配置"
         global ECH_LIST, PROBE_EXECUTOR
         ECH_LIST = ech_probe.fetch_ech_config(ECH_QUERY_NAME)
-        PROBE_EXECUTOR = ThreadPoolExecutor(max_workers=HANDSHAKE_CONCURRENCY)
+        PROBE_EXECUTOR = ThreadPoolExecutor(max_workers=PING_CONCURRENCY)
         print(f"[ECH] 已获取 {ECH_QUERY_NAME} 的 ECHConfig ({len(ECH_LIST)} 字节)\n")
 
         stage = "下载列表"
@@ -234,10 +235,10 @@ def main():
             raise RuntimeError("没有匹配到任何节点")
         print(f"[解析] 待测 {len(rows)} 个节点 (已按 ip:port 去重)\n")
 
-        # ---- 3. 并发 ECH 握手 ----
+        # ---- 3. 并发 ECH 探测 ----
         stage = "延迟测试"
         async def _ping():
-            sem = asyncio.Semaphore(HANDSHAKE_CONCURRENCY)
+            sem = asyncio.Semaphore(PING_CONCURRENCY)
             results = await asyncio.gather(
                 *(tls_rtt(r["ip"], r["port"], sem) for r in rows))
             for r, rtt in zip(rows, results):
@@ -247,7 +248,7 @@ def main():
         asyncio.run(_ping())
         lat = sorted(r["ping_ms"] for r in rows if r["ping_ms"] is not None)
         reachable = len(lat)
-        print(f"[延迟] 完成 {len(rows)} 个 | ECH 握手成功 {reachable} 个 "
+        print(f"[延迟] 完成 {len(rows)} 个 | ECH 探测成功 {reachable} 个 "
               f"({reachable / len(rows) * 100:.1f}%) | 失败 {len(rows) - reachable} 个 "
               f"| 耗时 {time.perf_counter() - t_ping:.1f}s")
         if lat:
@@ -258,7 +259,8 @@ def main():
         stage = "筛选+测速"
         picked = []
         for tag in COUNTRIES:
-            group = [r for r in rows if r["tag"] == tag and r["ping_ms"] is not None]
+            group = [r for r in rows if r["tag"] == tag
+                     and r["ping_ms"] is not None and r["ping_ms"] <= LATENCY_MAX_MS]
             group.sort(key=lambda x: x["ping_ms"])
             top = []
             for r in group:
@@ -319,7 +321,8 @@ def main():
         else:
             lines = [
                 f"耗时 {fmt_dur(time.perf_counter() - t0)} | 共测 {len(rows)} 个 | "
-                f"入选 {len(picked)} 个 (ECH 握手 x{HANDSHAKE_ATTEMPTS} 全过且 <= {HANDSHAKE_MAX_MS}ms, "
+                f"入选 {len(picked)} 个 (ECH+GET {HTTP_CHECK_PATH} 返回 {HTTP_EXPECT_STATUS} "
+                f"x{PING_ATTEMPTS} 全过 <= {LATENCY_MAX_MS}ms, "
                 f"SNI {SNI}, 测速 {SPEED_TARGET_HOST}{SPEED_TARGET_PATH})",
                 "",
             ]
