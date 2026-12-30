@@ -6,8 +6,8 @@ new Env('CF 域名优选')
 CF 优选域名延迟筛选
 
 流程: 下载域名列表 -> 所有域名统一并发 DoT 解析 IPv4 -> 域名下任一 IP 非 CF 即整个域名丢弃 -> 剔除解析 IP 超限的域名
-      -> 得到 IP 大列表 -> 分 3 轮整体平铺探测(ECH TLS1.3 握手 + HTTP GET 校验 200),
-         每轮某 IP 失败/超时立即淘汰, 不进入后续轮次, 3 轮全过取平均延迟
+      -> 得到 IP 大列表 -> 分多轮整体平铺探测(ECH TLS1.3 握手 + HTTP GET 校验 200),
+         每轮某 IP 失败/超时立即淘汰, 不进入后续轮次, 全部轮次全过取平均延迟
       -> 按延迟取前 N 个 IP, 再按 IP 顺序补足 N 个域名 -> 写两个 txt(上传) + 两个 csv(本地) -> 上传 GitHub Release
 
 环境变量(仅这四个, 均必填):
@@ -57,7 +57,7 @@ DNS_SNI = "dns.alidns.com"    # 证书校验用的 SNI, 留空则用 DNS 里的�
 DNS_TIMEOUT = 5.0             # 单次查询超时(秒)
 DNS_CONCURRENCY = 10          # 查询并发, 每次新建 TLS 连接, 太高会被限流
 
-PING_ATTEMPTS = 3             # 每个 IP 测几次, 取平均值作为该 IP 成绩
+PING_ATTEMPTS = 6             # 每个 IP 测几次, 取平均值作为该 IP 成绩
 PING_TIMEOUT_MS = 2000        # 单次探测超时(含完整 ECH TLS1.3 握手 + HTTP 首包, 别设太小)
 PING_CONCURRENCY = 50         # 并发数(TLS 握手吃 CPU, 太高会虚高)
 HTTP_CHECK_PATH = "/"         # ECH 握手后再发一次 HTTPS 请求, 校验 HTTP 层是否真能访问
@@ -238,8 +238,8 @@ async def resolve_all(domains):
 
 
 async def run_rounds(ips):
-    """3 轮平铺探测: 每轮所有存活 IP 同时探一次, 失败/超时立即淘汰不进下一轮.
-    返回 {ip: [每轮耗时...]}, 只含 3 轮全过的 IP"""
+    """多轮平铺探测: 每轮所有存活 IP 同时探一次, 失败/超时立即淘汰不进下一轮.
+    返回 {ip: [每轮耗时...]}, 只含全部轮次全过的 IP"""
     times = {ip: [] for ip in ips}
     alive = list(ips)
     for rnd in range(1, PING_ATTEMPTS + 1):
@@ -268,8 +268,8 @@ def main():
         print("CF 优选域名延迟筛选")
         print(f"  列表来源  : {len(DOWNLOAD_URLS)} 个 (源站+镜像, 挨个尝试 代理/直连, 全失败循环重试)")
         print(f"  DNS 解析  : {DNS} (DoT, SNI {DNS_SNI})")
-        print(f"  入选条件  : 域名下全部 IP 均在 CF 网段 且 CF IP 数 <= {MAX_IPS_PER_DOMAIN} 且 ECH TLS+HTTP({HTTP_EXPECT_STATUS}) 3 轮全过 <= {PING_TIMEOUT_MS} ms, 取前 {TOP_N} 个 IP / {TOP_N} 个域名")
-        print(f"  测试方式  : 所有域名并发解析 -> IP 大列表分 {PING_ATTEMPTS} 轮整体平铺探测(单次 ECH TLS1.3 握手 + GET {HTTP_CHECK_PATH} 返回 {HTTP_EXPECT_STATUS}), 任一轮失败/超时立即淘汰不进后续轮次, 3 轮全过取平均; 并发 {PING_CONCURRENCY}")
+        print(f"  入选条件  : 域名下全部 IP 均在 CF 网段 且 CF IP 数 <= {MAX_IPS_PER_DOMAIN} 且 ECH TLS+HTTP({HTTP_EXPECT_STATUS}) {PING_ATTEMPTS} 轮全过 <= {PING_TIMEOUT_MS} ms, 取前 {TOP_N} 个 IP / {TOP_N} 个域名")
+        print(f"  测试方式  : 所有域名并发解析 -> IP 大列表分 {PING_ATTEMPTS} 轮整体平铺探测(单次 ECH TLS1.3 握手 + GET {HTTP_CHECK_PATH} 返回 {HTTP_EXPECT_STATUS}), 任一轮失败/超时立即淘汰不进后续轮次, {PING_ATTEMPTS} 轮全过取平均; 并发 {PING_CONCURRENCY}")
         print(f"  上传 txt  : {OUT_TXT} (延迟最低域名), {OUT_IP_TXT} (延迟最低 IP)")
         print(f"  本地 csv  : {OUT_CSV}, {OUT_IP_CSV}")
         print(f"  握手 SNI  : {SNI} (ECH 外层 public_name: {ECH_QUERY_NAME})")
@@ -316,7 +316,7 @@ def main():
         print(f"\n[DNS] 域名 {len(domains)} 个 | 解析可用 {n_ok} | dns 失败 {n_dns_fail} | "
               f"非 CF {n_not_cf} | IP 超限 {n_too_many} | IP 去重后 {len(ip_domains)} 个\n")
 
-        # ---- 4. IP 大列表 3 轮平铺探测, 失败即淘汰 ----
+        # ---- 4. IP 大列表多轮平铺探测, 失败即淘汰 ----
         stage = "测延迟"
         rounds = asyncio.run(run_rounds(list(ip_domains)))
         ping_of = {ip: sum(v) / len(v) for ip, v in rounds.items()}
@@ -336,7 +336,7 @@ def main():
             if len(dom_picked) >= TOP_N:
                 break
         dom_selected = {d for d, _ in dom_picked}
-        print(f"[筛选] 3 轮全过 IP: {len(ip_ranked)} 个, 取前 {len(ip_picked)} 个; "
+        print(f"[筛选] {PING_ATTEMPTS} 轮全过 IP: {len(ip_ranked)} 个, 取前 {len(ip_picked)} 个; "
               f"域名补足 {len(dom_picked)} 个\n")
 
         # 每个域名的最佳通过 IP(用于 csv 明细)
