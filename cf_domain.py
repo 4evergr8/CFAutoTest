@@ -84,7 +84,8 @@ GITHUB_REPO = os.environ["GITHUB_REPO"]       # owner/repo, 例 4evergr8/CFAutoT
 GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]     # 有 repo 权限的 PAT
 RELEASE_TAG = "latest"                        # 固定 tag, 每次覆盖里面的附件
 RELEASE_NAME = "CFAutoTest Results"
-API_TIMEOUT = 15.0
+API_TIMEOUT = 3.0
+API_RETRY = 1.0
 
 # ============================================================
 
@@ -168,9 +169,8 @@ def download():
 
 
 def fetch(req, timeout=NET_TIMEOUT):
-    """走代理请求。返回 (status, body, err)"""
-    op = urllib.request.build_opener(urllib.request.ProxyHandler(
-        {"http": PROXY_URL, "https": PROXY_URL}))
+    """GitHub API 直连请求。返回 (status, body, err)"""
+    op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with op.open(req, timeout=timeout) as r:
             return r.status, r.read(), None
@@ -430,10 +430,11 @@ def main():
                 rq.add_header(k, v)
             if ctype:
                 rq.add_header("Content-Type", ctype)
-            st, body, err = fetch(rq, timeout=API_TIMEOUT)
-            if st is None:
-                raise RuntimeError(f"请求 {path} 失败: {err}")
-            return st, body
+            while True:
+                st, body, err = fetch(rq, timeout=API_TIMEOUT)
+                if st is not None:
+                    return st, body
+                time.sleep(API_RETRY)
 
         # 取或建 release
         st, rb = gh(f"/releases/tags/{RELEASE_TAG}")
