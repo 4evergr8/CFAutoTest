@@ -40,6 +40,15 @@ import ech_probe
 # ============================================================
 
 SOURCE_URL = "https://raw.githubusercontent.com/cmliu/CF-Pages-BestCF/main/cf_domains.txt"
+# 列表下载源: 源站 + 反代/镜像, 按顺序挨个尝试(每个都先代理后直连), 成功即停, 全失败从头循环
+DOWNLOAD_URLS = [
+    SOURCE_URL,
+    f"https://ghproxy.net/{SOURCE_URL}",
+    f"https://gh-proxy.com/{SOURCE_URL}",
+    "https://cdn.jsdelivr.net/gh/cmliu/CF-Pages-BestCF@main/cf_domains.txt",
+    "https://fastly.jsdelivr.net/gh/cmliu/CF-Pages-BestCF@main/cf_domains.txt",
+    "https://gcore.jsdelivr.net/gh/cmliu/CF-Pages-BestCF@main/cf_domains.txt",
+]
 PORT = 2053                    # CF 非 443 HTTPS 端口, 避开针对 443 的干扰
 
 # 域名解析走 DoT (tls://host:port, 端口默认 853)
@@ -158,14 +167,22 @@ def is_cf(ip):
 
 
 def download():
-    """走代理下载域名列表"""
-    op = urllib.request.build_opener(urllib.request.ProxyHandler(
-        {"http": PROXY_URL, "https": PROXY_URL}))
-    req = urllib.request.Request(SOURCE_URL, headers={"User-Agent": UA, "Accept": "*/*"})
-    with op.open(req, timeout=NET_TIMEOUT) as r:
-        data = r.read()
-    print(f"[下载] 成功, {len(data)} 字节")
-    return data
+    """挨个尝试下载源(每个先代理后直连), 成功即返回; 全失败从头循环"""
+    while True:
+        for url in DOWNLOAD_URLS:
+            for use_proxy in (True, False):
+                mode = "代理" if use_proxy else "直连"
+                try:
+                    op = urllib.request.build_opener(urllib.request.ProxyHandler(
+                        {"http": PROXY_URL, "https": PROXY_URL} if use_proxy else {}))
+                    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+                    with op.open(req, timeout=NET_TIMEOUT) as r:
+                        data = r.read()
+                    print(f"[下载] 成功: {url} ({mode}), {len(data)} 字节")
+                    return data
+                except Exception as e:
+                    print(f"[下载] 失败: {url} ({mode}): {type(e).__name__}: {e}", flush=True)
+        print("[下载] 全部失败, 从头重试", flush=True)
 
 
 def fetch(req, timeout=NET_TIMEOUT):
@@ -249,7 +266,7 @@ def main():
 
         print("=" * 68)
         print("CF 优选域名延迟筛选")
-        print(f"  列表来源  : {SOURCE_URL}")
+        print(f"  列表来源  : {len(DOWNLOAD_URLS)} 个 (源站+镜像, 挨个尝试 代理/直连, 全失败循环重试)")
         print(f"  DNS 解析  : {DNS} (DoT, SNI {DNS_SNI})")
         print(f"  入选条件  : 域名下全部 IP 均在 CF 网段 且 CF IP 数 <= {MAX_IPS_PER_DOMAIN} 且 ECH TLS+HTTP({HTTP_EXPECT_STATUS}) 3 轮全过 <= {PING_TIMEOUT_MS} ms, 取前 {TOP_N} 个 IP / {TOP_N} 个域名")
         print(f"  测试方式  : 所有域名并发解析 -> IP 大列表分 {PING_ATTEMPTS} 轮整体平铺探测(单次 ECH TLS1.3 握手 + GET {HTTP_CHECK_PATH} 返回 {HTTP_EXPECT_STATUS}), 任一轮失败/超时立即淘汰不进后续轮次, 3 轮全过取平均; 并发 {PING_CONCURRENCY}")
