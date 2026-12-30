@@ -73,7 +73,8 @@ GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]     # 有 repo 权限的 PAT
 RELEASE_TAG = "latest"                        # 固定 tag, 每次覆盖里面的附件
 RELEASE_NAME = "CFAutoTest Results"
 NET_TIMEOUT = 5.0             # 下载列表的单次超时(秒)
-API_TIMEOUT = 15.0            # 调用 GitHub API 的超时(秒), 上传附件留些余量
+API_TIMEOUT = 3.0             # 调用 GitHub API 的超时(秒)
+API_RETRY = 1.0               # GitHub API 失败重试间隔(秒)
 
 # ============================================================
 
@@ -98,10 +99,10 @@ def fmt_dur(sec):
     return f"{sec / 3600:.1f}h"
 
 
-def fetch(req, timeout=NET_TIMEOUT):
-    """走代理请求。返回 (status, body, err)"""
+def fetch(req, timeout=NET_TIMEOUT, use_proxy=True):
+    """请求。返回 (status, body, err)"""
     op = urllib.request.build_opener(urllib.request.ProxyHandler(
-        {"http": PROXY_URL, "https": PROXY_URL}))
+        {"http": PROXY_URL, "https": PROXY_URL} if use_proxy else {}))
     try:
         with op.open(req, timeout=timeout) as r:
             return r.status, r.read(), None
@@ -356,10 +357,11 @@ def main():
                 rq.add_header(k, v)
             if ctype:
                 rq.add_header("Content-Type", ctype)
-            st_, body, err = fetch(rq, timeout=API_TIMEOUT)
-            if st_ is None:
-                raise RuntimeError(f"请求 {path} 失败: {err}")
-            return st_, body
+            while True:
+                st_, body, err = fetch(rq, timeout=API_TIMEOUT, use_proxy=False)
+                if st_ is not None:
+                    return st_, body
+                time.sleep(API_RETRY)
 
         # 取或建 release
         st, rb = gh(f"/releases/tags/{RELEASE_TAG}")
